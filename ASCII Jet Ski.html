@@ -1,0 +1,3449 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>ASCII Jet Ski</title>
+<style>
+  html, body {
+    margin: 0;
+    height: 100%;
+    background: #000;
+    overflow: hidden;
+  }
+  body {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  canvas { display: block; }
+
+  /* Lobby: plain HTML over the canvas, in the same white-on-black monospace look. */
+  [hidden] { display: none !important; }
+  #lobby {
+    position: fixed; inset: 0; overflow: auto; display: flex; padding: 8px;
+    font: bold clamp(10px, 1.6vh, 14px)/1.45 "Courier New", ui-monospace, monospace;
+    color: #c8c8c8; text-align: center;
+  }
+  #card {
+    margin: auto; width: min(46em, 100%); box-sizing: border-box; padding: 1em 1.4em;
+    background: #000; border: 3px double #c8c8c8;
+  }
+  #logo { margin: 0 0 0.7em; font: inherit; line-height: 1.05; color: #00e5ff; }
+  .row { display: flex; gap: 0.8em; justify-content: center; align-items: center;
+         flex-wrap: wrap; margin: 0.6em 0; }
+  button, input {
+    font: inherit; color: #fff; background: #000; border: 2px solid #c8c8c8;
+    border-radius: 0; padding: 0.35em 0.8em;
+  }
+  button { cursor: pointer; }
+  button:hover, button:focus-visible { background: #fff; color: #000; outline: none; }
+  input { text-align: center; text-transform: uppercase; }
+  input:focus { outline: 2px dashed #fff; outline-offset: 2px; }
+  #name { width: 5em; font-size: 1.3em; letter-spacing: 0.25em; }
+  #code { width: 8em; letter-spacing: 0.2em; }
+  #link { width: 100%; box-sizing: border-box; text-transform: none; font-weight: normal; }
+  #room-code { font-size: 2em; letter-spacing: 0.3em; color: #fff; }
+  #players { display: grid; grid-template-columns: 1fr 1fr; gap: 0 1.5em; margin: 0.3em auto;
+             padding: 0 0 0 2.5em; max-width: 30em; text-align: left; white-space: pre; }
+  #players li.open { color: #707070; }
+  .help { border-top: 2px dashed #505050; margin: 0.8em 0 0; padding-top: 0.6em; }
+  .help p { margin: 0.1em 0; }
+  .red { color: #ff4545; }
+  .yellow { color: #ffd400; }
+  .box { color: #ff4fd8; }
+  #status { min-height: 1.45em; margin: 0.5em 0 0; color: #fff; }
+  #status.error { color: #ff4545; }
+
+  /* Sound toggle, on top of every screen. */
+  #mute {
+    position: fixed; right: 8px; bottom: 8px; z-index: 2; border: 0; padding: 4px 8px;
+    font: bold 13px "Courier New", ui-monospace, monospace;
+  }
+</style>
+<!-- PeerJS powers online play. Solo practice works even if it fails to load. -->
+<script async src="https://unpkg.com/peerjs@1.5.5/dist/peerjs.min.js"></script>
+</head>
+<body>
+<canvas id="screen" aria-label="ASCII jet ski racing game"></canvas>
+
+<button id="mute" type="button" aria-pressed="false">[MUTE]</button>
+
+<div id="lobby">
+  <main id="card">
+    <pre id="logo" aria-label="Jet Ski"></pre>
+
+    <section id="menu">
+      <div class="row">
+        <label for="name">YOUR ARCADE NAME</label>
+        <input id="name" maxlength="3" placeholder="ABC" autocomplete="off" spellcheck="false">
+      </div>
+      <div class="row"><button id="create">CREATE ROOM</button></div>
+      <div class="row">
+        <input id="code" maxlength="6" placeholder="CODE" aria-label="Room code"
+               autocomplete="off" spellcheck="false">
+        <button id="join">JOIN ROOM</button>
+      </div>
+      <div class="row"><button id="solo">SOLO PRACTICE</button></div>
+      <div class="help">
+        <p>UP/W THROTTLE &nbsp; DOWN/S BRAKE &nbsp; LEFT,RIGHT / A,D CARVE</p>
+        <p>SPACE USE ITEM &nbsp; M MUTE &nbsp; ESC ESC LEAVE</p>
+        <p>SOLO: P PAUSE, R RESTART</p>
+        <p class="red">RED R BUOY: PASS ON ITS RIGHT &gt;&gt;</p>
+        <p class="yellow">YELLOW L BUOY: &lt;&lt; PASS ON ITS LEFT</p>
+        <p>CLEAN PASSES ADD POWER &middot; RAMPS BOOST &middot; <span class="box">GRAB [?] BOXES</span></p>
+        <p id="records"></p>
+      </div>
+    </section>
+
+    <section id="busy" hidden>
+      <p id="busy-text"></p>
+      <div class="row"><button id="cancel">CANCEL</button></div>
+    </section>
+
+    <section id="room" hidden>
+      <div>ROOM &nbsp;<span id="room-code"></span></div>
+      <div class="row"><button id="copy">COPY INVITE LINK</button></div>
+      <input id="link" readonly aria-label="Invite link">
+      <p id="local-note" hidden>THIS PAGE IS A LOCAL FILE, SO THE LINK ONLY WORKS ON THIS COMPUTER.
+        PUT THE FILE ONLINE, OR SEND FRIENDS THE FILE AND THE ROOM CODE.</p>
+      <p id="count"></p>
+      <ol id="players"></ol>
+      <p id="room-note"></p>
+      <div class="row">
+        <button id="start">START RACE</button>
+        <button id="leave">LEAVE ROOM</button>
+      </div>
+    </section>
+
+    <p id="status" role="status"></p>
+  </main>
+</div>
+
+<script>
+"use strict";
+
+/* ============================================================================
+   SECTIONS
+     1. CONFIG        every tunable number, including the course and items
+     2. UTILS         math helpers, event bus
+     3. INPUT         keyboard -> abstract controls
+     4. WAVES         deterministic water height field
+     5. TRACK         closed-loop course: shoreline, buoys, ramps, scenery
+     6. JETSKI        racer state and momentum physics
+     7. ITEMS         item boxes, the four items, hazards in the water
+     8. AI            computer drivers (produce the same controls as a keyboard)
+     9. RACE          countdown, laps, timer, buoy judging, standings
+    10. EFFECTS       wake and splash particles
+    11. WORLD         owns the simulation (solo, or on the host of a room)
+    12. ASCII SCREEN  character grid + glyph atlas
+    13. ART           sprites
+    14. RENDERER      world -> characters
+    15. HUD           text overlays and minimap
+    16. AUDIO         synthesized sound effects (Web Audio) and the mute toggle
+    17. NETWORK       PeerJS rooms: host-authoritative sync, prediction, playback
+    18. LOBBY         name entry, create / join room, invite link
+    19. GAME          state machine and fixed-timestep loop
+
+   WORLD AXES:  x/z = the water plane, y = up.
+   HEADING:     radians, 0 = +z, positive turns right (toward +x).
+   COURSE:      s = metres along the centreline from the start line.
+                lateral = metres right (+) or left (-) of the centreline.
+   ========================================================================== */
+
+/* ---------------------------------------------------------------- 1. CONFIG */
+/* ASCII SIZE: the screen is 120x40 characters multiplied by DETAIL. Raise it for
+   smaller characters, lower it for bigger ones (1 to 2 works well). */
+const DETAIL = 1.5;
+const scaled = n => Math.round(n * DETAIL);   // a size designed for 120x40
+
+/* Every colour the canvas draws with. The numbers in PALETTE are what the
+   drawing code calls a "shade"; change the hex values to restyle the game. */
+const PALETTE = [
+  "#ffffff", "#c8c8c8", "#8a8a8a", "#505050",   // 0-3: white ink, bright -> faint
+  "#ff4545",                                    // 4: red buoys, torpedoes, alerts
+  "#ffd400",                                    // 5: yellow buoys, turbo
+  "#ff4fd8",                                    // 6: item boxes
+  "#3ddc84", "#23975a",                         // 7-8: ramps
+  "#4aa8ff", "#2b6fd6",                         // 9-10: tidal wave
+  "#ff7a00",                                    // 11: sea mines
+  // 12-17: jet skis, by grid number 1 to 6
+  "#00e5ff", "#b6ff00", "#b388ff", "#ffab40", "#ff8a9a", "#7d95ff"
+];
+const INK = {
+  bright: 0, normal: 1, dim: 2, faint: 3, red: 4, yellow: 5, box: 6,
+  ramp: 7, rampDim: 8, wave: 9, waveDim: 10, mine: 11, ski: 12
+};
+/** Each racer's colour follows their grid number, so it matches on every screen. */
+const skiShade = ski => INK.ski + ((parseInt(ski.digit, 10) || 1) - 1) % 6;
+
+const CONFIG = {
+  screen: { cols: scaled(120), rows: scaled(40), cellAspect: 1.75 },
+  colors: { bg: "#000000", shades: PALETTE },
+  camera: {
+    horizonRow: scaled(11),
+    height: 5,
+    back: 10,           // distance behind the local racer
+    focal: scaled(40),  // vertical focal length, in character rows
+    near: 3.5,
+    far: 150,
+    turnFollow: 3.5     // how quickly the camera swings behind the ski
+  },
+  course: {
+    halfWidth: 13.75,   // water half-width in metres (each side)
+    bankHeight: 0.75,   // height of the shoreline barrier
+    // Closed Catmull-Rom spline [x, z]. The start line is at the first point.
+    points: [[0,0],[0,45],[0,90],[0,130],[14,172],[52,192],[94,182],[114,150],[134,122],
+             [150,90],[152,46],[152,0],[152,-44],[134,-84],[98,-98],[64,-84],[32,-80],
+             [8,-62],[0,-34]],
+    // [s, lateral]. Colours alternate red, yellow (keep the count even).
+    // RED: pass on its right.  YELLOW: pass on its left.
+    buoys: [[110, 2], [160, -2], [215, 2], [366, -1], [475, 1.5],
+            [525, -2], [572, 0], [628, -1.5], [680, 1], [728, -2]],
+    ramps: [[42, 0], [298, 0], [408, 0]],          // [s of ramp centre, lateral]
+    ramp: { length: 7, width: 6, height: 1.3 }
+  },
+  waves: [
+    // amp, length, travel direction (dx, dz), speed.
+    { amp: 0.65, length: 30,  dx:  0.12, dz: -1.0, speed: 6.0, sharp: true, grouped: true },
+    { amp: 0.25, length: 14,  dx: -0.60, dz: -0.8, speed: 4.5, sharp: true },
+    { amp: 0.11, length: 6.5, dx:  0.90, dz: -0.4, speed: 3.0 },
+    { amp: 0.04, length: 3.2, dx: -0.70, dz:  0.7, speed: 2.2 }
+  ],
+  ski: {
+    radius: 1.1,         // collision radius
+    accel: 15,
+    maxSpeed: 24,        // top speed with an empty power meter
+    brake: 20,
+    coastDrag: 0.55,
+    maxTurn: 2.0,        // rad/s
+    turnResponse: 5.0,   // lower = heavier, laggier steering
+    airTurnResponse: 2.2,
+    airControl: 0.35,    // steering authority while airborne
+    grip: 2.1,           // sideways damping. LOWER = MORE DRIFT
+    driftCarry: 0.35,    // share of scrubbed side-speed returned as forward speed
+    autoStraighten: 0.8, // gentle pull toward the course direction
+    autoStraightenMax: 1.2,  // no assist beyond this angle (rad)
+    waveForce: 3.0       // how hard wave slopes shove the ski
+  },
+  power: { levels: 5, speedStep: 1.6 },   // each level adds this much top speed
+  shore: {
+    speedFactor: 0.5,    // speed limit while scraping, as a share of top speed
+    drag: 3.0,           // how fast you drop to that limit
+    bounce: 0.2,
+    deflect: 2.5         // how strongly the bank turns your nose back
+  },
+  collision: { restitution: 0.6 },
+  crest: {
+    minProminence: 1.0,  // trough-to-peak height that counts as a "real" wave
+    minSpeed: 7,         // below this, crests do nothing
+    airSpeed: 19,        // at or above this, you launch
+    cooldown: 1.4,
+    gravity: 21,
+    visualLift: 0.5,     // extra on-screen height so jumps read clearly
+    boostTime: 0.9,
+    boostKick: 3,
+    boostAccel: 14,
+    boostBonus: 8        // temporary extra top speed
+  },
+  jump: {
+    minSpeed: 10,        // slower than this and the ramp will not launch you
+    boostTime: 1.6,      // reward after landing a ramp jump
+    boostKick: 8,
+    boostBonus: 11
+  },
+  race: { laps: 3, countdown: 3 },
+  items: {
+    rows: [85, 250, 450, 652],          // course position of each row of boxes
+    across: [-0.7, -0.35, 0, 0.35, 0.7],// box positions, as a share of half-width
+    respawn: 4,          // seconds before a collected box returns
+    reach: 1.2,          // box pickup radius (added to the ski radius)
+    roll: 0.8,           // slot-machine delay before an item can be used
+    odds: { turbo: 1, torpedo: 1, mine: 1, wave: 1 },   // relative chances
+    turbo:   { time: 3, bonus: 18, accel: 45, assist: 2.5 },
+    torpedo: { speed: 68, life: 5.5, lockRange: 160, homing: 16, hitWidth: 2.4 },
+    mine:    { arm: 0.6, life: 30, max: 12, radius: 1.3 },
+    wave:    { speed: 65, life: 4, push: 14, speedKeep: 0.55, slowTime: 2,
+               slowFactor: 0.65, height: 2.4 },
+    spin:    { time: 1.4, shield: 1.6, drag: 4 }   // shield = item immunity afterwards
+  },
+  ai: [   // CPU racers fill empty grid slots, in this order
+    { name: "CP1", pace: 0.93, missRate: 0.12, takesRamps: true,  seed: 11 },
+    { name: "CP2", pace: 0.87, missRate: 0.25, takesRamps: false, seed: 29 },
+    { name: "CP3", pace: 0.90, missRate: 0.18, takesRamps: true,  seed: 47 }
+  ],
+  grid: {
+    minRacers: 4,        // bots fill the field up to this many
+    // Starting slots as [progress behind the line, lateral], most central first.
+    single: [[-6, -2.5], [-6, 2.5], [-6, -7.5], [-6, 7.5]],
+    double: [[-6, 0], [-6, -7], [-6, 7], [-13, 0], [-13, -7], [-13, 7]]
+  },
+  net: {
+    maxPlayers: 6,
+    peerOptions: {},     // e.g. your own PeerServer, or TURN servers under config.iceServers
+    prefix: "ascii-jetski-v1-",      // keeps room codes apart from other PeerJS apps
+    codeLength: 4,
+    alphabet: "ABCDEFGHJKLMNPQRSTUVWXYZ23456789",   // no look-alikes
+    snapshotRate: 20,    // host -> guest updates per second
+    interpDelay: 0.1,    // how far in the past guests draw other racers (s)
+    extrapolate: 0.15,   // longest guess ahead when a snapshot is late (s)
+    smoothing: 12,       // how fast prediction corrections fade in
+    snapDistance: 8,     // corrections bigger than this (m) jump instead
+    inputQueue: 6,       // host buffers at most this many inputs per guest
+    maxBuffered: 65536,  // bytes queued before snapshots are skipped
+    heartbeat: 1,        // seconds between keep-alives
+    timeout: 10,         // silence before a peer is considered gone (s)
+    joinTimeout: 15
+  },
+  step: 1 / 60
+};
+
+/* ----------------------------------------------------------------- 2. UTILS */
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+const damp = (rate, dt) => 1 - Math.exp(-rate * dt);   // frame-rate independent lerp factor
+const smoothstep = (a, b, v) => { const t = clamp((v - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+const mod = (n, m) => ((n % m) + m) % m;
+/** Signed smallest difference a - b between two angles. */
+const angleDiff = (a, b) => Math.atan2(Math.sin(a - b), Math.cos(a - b));
+const formatTime = t => {
+  if (t === null || t === undefined || !isFinite(t)) return "--:--.--";
+  const cs = Math.floor(t * 100);
+  const two = n => String(n).padStart(2, "0");
+  return `${two(Math.floor(cs / 6000))}:${two(Math.floor(cs / 100) % 60)}.${two(cs % 100)}`;
+};
+const ordinal = n => n + (["TH", "ST", "ND", "RD"][n < 4 ? n : 0]);
+
+/** Stable pseudo-random value in [0,1) for an integer pair. */
+function hash2(a, b) {
+  let h = Math.imul(a | 0, 374761393) + Math.imul(b | 0, 668265263);
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+
+class EventBus {
+  constructor() {
+    this.handlers = {};
+    this.tap = null;          // sees every event; the host uses it to forward them
+  }
+  on(name, fn) { (this.handlers[name] ||= []).push(fn); }
+  emit(name, data) {
+    if (this.tap) this.tap(name, data);
+    (this.handlers[name] || []).forEach(fn => fn(data));
+  }
+}
+
+/* ----------------------------------------------------------------- 3. INPUT */
+class Input {
+  constructor() {
+    this.keys = new Set();
+    this.bindings = {
+      up:    ["ArrowUp", "KeyW"],
+      down:  ["ArrowDown", "KeyS"],
+      left:  ["ArrowLeft", "KeyA"],
+      right: ["ArrowRight", "KeyD"]
+    };
+    this.onPress = () => {};
+    this.itemLatch = false;          // remembers a tap shorter than one physics step
+    this.enabled = false;            // off while menus are showing, so typing works
+    const used = new Set([...Object.values(this.bindings).flat(), "Space"]);
+    addEventListener("keydown", e => {
+      if (!this.enabled || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (used.has(e.code)) e.preventDefault();
+      this.keys.add(e.code);
+      if (e.repeat) return;
+      if (e.code === "Space") this.itemLatch = true;
+      this.onPress(e.code);
+    });
+    addEventListener("keyup", e => this.keys.delete(e.code));
+    addEventListener("blur", () => this.keys.clear());
+  }
+  held(action) { return this.bindings[action].some(k => this.keys.has(k)); }
+  setEnabled(on) {
+    this.enabled = on;
+    this.keys.clear();
+    this.itemLatch = false;
+  }
+  /** Plain object, so it can be sent over the network as-is. */
+  read() {
+    const item = this.itemLatch;
+    this.itemLatch = false;
+    return {
+      item,                          // true for one step per Spacebar press
+      throttle: this.held("up") ? 1 : 0,
+      brake: this.held("down") ? 1 : 0,
+      steer: (this.held("right") ? 1 : 0) - (this.held("left") ? 1 : 0)
+    };
+  }
+}
+const NO_CONTROLS = Object.freeze({ throttle: 0, brake: 0, steer: 0, item: false });
+
+/* ----------------------------------------------------------------- 4. WAVES */
+/* Height depends only on (x, z, time): peers that share a clock share the sea. */
+class WaveField {
+  constructor(layers) {
+    this.layers = layers.map(w => {
+      const len = Math.hypot(w.dx, w.dz);
+      return { ...w, dx: w.dx / len, dz: w.dz / len, k: (Math.PI * 2) / w.length };
+    });
+  }
+  height(x, z, t) {
+    let h = 0;
+    for (let i = 0; i < this.layers.length; i++) {
+      const w = this.layers[i];
+      let v = Math.sin(w.k * (w.dx * x + w.dz * z - w.speed * t) + i * 1.7);
+      if (w.sharp) v = 2 * ((v + 1) * 0.5) * Math.sqrt((v + 1) * 0.5) - 0.85;  // peaked crests, wide troughs
+      let amp = w.amp;
+      // "Wave sets": patches of the main swell are bigger than others.
+      if (w.grouped) amp *= 0.85 + 0.35 * Math.sin(z * 0.023 + x * 0.06 - t * 0.4);
+      h += v * amp;
+    }
+    return h;
+  }
+  /** Surface slope as {x, z}. */
+  gradient(x, z, t) {
+    const e = 0.4;
+    return {
+      x: (this.height(x + e, z, t) - this.height(x - e, z, t)) / (2 * e),
+      z: (this.height(x, z + e, t) - this.height(x, z - e, t)) / (2 * e)
+    };
+  }
+}
+
+/* ----------------------------------------------------------------- 5. TRACK */
+/* Static course data. Identical on every machine, so it never needs syncing. */
+class Track {
+  constructor(cfg) {
+    this.cfg = cfg;
+    this.halfWidth = cfg.halfWidth;
+    this.buildCenterline(cfg.points);
+    this.buildGrid();
+    this.buildDistanceField();
+    this.buoys = cfg.buoys.map(([s, lat], index) =>
+      ({ ...this.place(s, lat), index, color: index % 2 ? "yellow" : "red" }));
+    this.ramps = cfg.ramps.map(([s, lat], index) => ({ ...this.place(s, lat), ...cfg.ramp, index }));
+    this.scenery = this.buildScenery();
+  }
+
+  /** Sample the closed spline into points spaced about one metre apart. */
+  buildCenterline(P) {
+    const spline = (a, b, c, d, t) => 0.5 * (2 * b + (c - a) * t +
+      (2 * a - 5 * b + 4 * c - d) * t * t + (3 * b - a - 3 * c + d) * t * t * t);
+    const fine = [];
+    for (let i = 0; i < P.length; i++) {
+      const q = k => P[mod(i + k, P.length)];
+      for (let j = 0; j < 60; j++) {
+        fine.push([0, 1].map(a => spline(q(-1)[a], q(0)[a], q(1)[a], q(2)[a], j / 60)));
+      }
+    }
+    const dist = [0];
+    for (let i = 1; i <= fine.length; i++) {
+      const a = fine[i - 1], b = fine[i % fine.length];
+      dist.push(dist[i - 1] + Math.hypot(b[0] - a[0], b[1] - a[1]));
+    }
+    this.length = dist[fine.length];
+    const n = this.count = Math.round(this.length);
+    this.ds = this.length / n;
+    this.px = new Float64Array(n); this.pz = new Float64Array(n);
+    this.tx = new Float64Array(n); this.tz = new Float64Array(n);
+    for (let i = 0, j = 0; i < n; i++) {
+      const s = i * this.ds;
+      while (dist[j + 1] < s) j++;
+      const t = (s - dist[j]) / (dist[j + 1] - dist[j]);
+      const a = fine[j], b = fine[(j + 1) % fine.length];
+      this.px[i] = lerp(a[0], b[0], t);
+      this.pz[i] = lerp(a[1], b[1], t);
+    }
+    for (let i = 0; i < n; i++) {
+      const dx = this.px[(i + 1) % n] - this.px[mod(i - 1, n)];
+      const dz = this.pz[(i + 1) % n] - this.pz[mod(i - 1, n)];
+      const len = Math.hypot(dx, dz);
+      this.tx[i] = dx / len; this.tz[i] = dz / len;
+    }
+  }
+
+  /** Lookup table: nearest centreline sample for every 2 m cell. */
+  buildGrid() {
+    const margin = 50, cell = 2;
+    const minX = Math.min(...this.px) - margin, maxX = Math.max(...this.px) + margin;
+    const minZ = Math.min(...this.pz) - margin, maxZ = Math.max(...this.pz) + margin;
+    const w = Math.ceil((maxX - minX) / cell), h = Math.ceil((maxZ - minZ) / cell);
+    const nearest = new Int16Array(w * h);
+    for (let j = 0; j < h; j++) {
+      for (let i = 0; i < w; i++) {
+        const x = minX + (i + 0.5) * cell, z = minZ + (j + 0.5) * cell;
+        let best = Infinity, at = 0;
+        for (let k = 0; k < this.count; k++) {
+          const d = (x - this.px[k]) ** 2 + (z - this.pz[k]) ** 2;
+          if (d < best) { best = d; at = k; }
+        }
+        nearest[j * w + i] = at;
+      }
+    }
+    this.grid = { minX, minZ, cell, w, h, nearest };
+  }
+
+  /** Distance to the centreline at every grid corner, for fast drawing. */
+  buildDistanceField() {
+    const g = this.grid, hit = {};
+    const field = new Float32Array((g.w + 1) * (g.h + 1));
+    for (let j = 0; j <= g.h; j++) {
+      for (let i = 0; i <= g.w; i++) {
+        // Sample just inside the grid so edge corners still resolve.
+        const x = g.minX + Math.min(i * g.cell, g.w * g.cell - 0.01);
+        const z = g.minZ + Math.min(j * g.cell, g.h * g.cell - 0.01);
+        field[j * (g.w + 1) + i] = Math.abs(this.locate(x, z, hit).lateral);
+      }
+    }
+    this.field = field;
+  }
+
+  /** Approximate distance from the centreline (interpolated, very cheap). */
+  distanceAt(x, z) {
+    const g = this.grid;
+    const u = (x - g.minX) / g.cell, v = (z - g.minZ) / g.cell;
+    if (u < 0 || v < 0 || u >= g.w || v >= g.h) return 999;
+    const i = u | 0, j = v | 0, fu = u - i, fv = v - j;
+    const a = j * (g.w + 1) + i, b = a + g.w + 1, f = this.field;
+    return lerp(lerp(f[a], f[a + 1], fu), lerp(f[b], f[b + 1], fu), fv);
+  }
+
+  /**
+   * World position -> course coordinates. Writes into `out` (pass a scratch
+   * object in hot loops). Far from the course, lateral is 999.
+   */
+  locate(x, z, out = {}) {
+    const g = this.grid, n = this.count;
+    const i = Math.floor((x - g.minX) / g.cell), j = Math.floor((z - g.minZ) / g.cell);
+    if (i < 0 || j < 0 || i >= g.w || j >= g.h) { out.s = 0; out.lateral = 999; return out; }
+    const seed = g.nearest[j * g.w + i];
+    let best = Infinity;
+    for (let k = -4; k <= 4; k++) {
+      const a = mod(seed + k, n), b = (a + 1) % n;
+      const sx = this.px[b] - this.px[a], sz = this.pz[b] - this.pz[a];
+      const t = clamp(((x - this.px[a]) * sx + (z - this.pz[a]) * sz) / (sx * sx + sz * sz), 0, 1);
+      const dx = x - this.px[a] - sx * t, dz = z - this.pz[a] - sz * t;
+      const d = dx * dx + dz * dz;
+      if (d < best) {
+        best = d;
+        const tx = lerp(this.tx[a], this.tx[b], t), tz = lerp(this.tz[a], this.tz[b], t);
+        out.s = mod((a + t) * this.ds, this.length);
+        out.lateral = Math.sqrt(d) * (dx * tz - dz * tx >= 0 ? 1 : -1);
+      }
+    }
+    return out;
+  }
+
+  /** Course coordinates -> world position and direction. */
+  place(s, lateral = 0) {
+    const f = mod(s, this.length) / this.ds;
+    const a = Math.floor(f) % this.count, b = (a + 1) % this.count, t = f - Math.floor(f);
+    let dx = lerp(this.tx[a], this.tx[b], t), dz = lerp(this.tz[a], this.tz[b], t);
+    const len = Math.hypot(dx, dz); dx /= len; dz /= len;
+    return {
+      s: mod(s, this.length), lateral, dx, dz, heading: Math.atan2(dx, dz),
+      x: lerp(this.px[a], this.px[b], t) + dz * lateral,
+      z: lerp(this.pz[a], this.pz[b], t) - dx * lateral
+    };
+  }
+
+  /** Shortest signed distance along the loop from s0 to s1. */
+  delta(s1, s0) { return mod(s1 - s0 + this.length / 2, this.length) - this.length / 2; }
+
+  /** Position on a ramp ({ramp, along, across}) or null. */
+  rampAt(x, z, ramps = this.ramps) {
+    for (const r of ramps) {
+      const dx = x - r.x, dz = z - r.z;
+      const along = dx * r.dx + dz * r.dz, across = dx * r.dz - dz * r.dx;
+      if (Math.abs(along) <= r.length / 2 && Math.abs(across) <= r.width / 2)
+        return { ramp: r, along, across };
+    }
+    return null;
+  }
+
+  /** True on the run-up to a ramp, where wave crests do not launch you. */
+  nearRamp(x, z) {
+    return this.ramps.some(r => {
+      const dx = x - r.x, dz = z - r.z;
+      const along = dx * r.dx + dz * r.dz, across = dx * r.dz - dz * r.dx;
+      return along > -26 && along < r.length / 2 && Math.abs(across) < r.width;
+    });
+  }
+
+  buildScenery() {
+    const out = [], hit = {}, types = ["palm", "pine", "rock", "bush", "bush"];
+    for (let i = 0; i * 6 < this.length; i++) {
+      for (const side of [-1, 1]) {
+        const offset = this.halfWidth + 2.5 + hash2(i, side * 3) * 15;
+        const p = this.place(i * 6 + hash2(i, side * 5) * 4, side * offset);
+        // Skip anything that would land in another stretch of water.
+        if (Math.abs(this.locate(p.x, p.z, hit).lateral) < this.halfWidth + 2) continue;
+        out.push({ type: types[Math.floor(hash2(i, side * 7) * types.length)], x: p.x, z: p.z });
+      }
+    }
+    return out;
+  }
+}
+
+/* ---------------------------------------------------------------- 6. JETSKI */
+class JetSki {
+  constructor(id, { name = id, digit = "=", isAI = false } = {}) {
+    Object.assign(this, {
+      id, name, digit, isAI,
+      x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0,
+      heading: 0, turnVel: 0,
+      airborne: false, airTime: 0, altitude: 0,    // altitude = height above water
+      boostTimer: 0, boostBonus: 0, crestTimer: 0,
+      drift: 0, scrapeTimer: 0, bumpTimer: 0,
+      onRamp: null, rampJump: false,
+      lastWater: 0, troughWater: 0, wasRising: false, primed: false,
+      // course + race state
+      s: 0, lateral: 0, progress: 0, pace: 1,
+      power: 0, nextBuoy: 0, lapsDone: 0, lapStart: 0, lapTimes: [], finishTime: null,
+      wrongWayTime: 0, stuckTime: 0,
+      // items
+      item: null, itemRoll: 0, itemAge: 0,
+      turboTimer: 0, spinTimer: 0, shieldTimer: 0, slowTimer: 0
+    });
+    this.controls = NO_CONTROLS;
+    this.input = NO_CONTROLS;      // controls actually applied this step
+  }
+  get speed() { return Math.hypot(this.vx, this.vz); }
+  get finished() { return this.finishTime !== null; }
+  get scraping() { return this.scrapeTimer > 0; }
+  /** Top speed from the power meter (before temporary boosts). */
+  get topSpeed() {
+    return (CONFIG.ski.maxSpeed + this.power * CONFIG.power.speedStep) * this.pace;
+  }
+
+  /** Put the ski at a course position. progress may be negative (behind the line). */
+  spawn(track, progress, lateral) {
+    const p = track.place(progress, lateral);
+    Object.assign(this, { x: p.x, z: p.z, heading: p.heading, s: p.s, lateral, progress });
+  }
+
+  /** Complete physics and race state as a compact array, for the network. */
+  serialize() {
+    return [...JetSki.STATE.map(k => this[k]), this.onRamp ? this.onRamp.index : -1];
+  }
+  applySnapshot(values, track) {
+    JetSki.STATE.forEach((k, i) => { this[k] = values[i]; });
+    this.onRamp = track.ramps[values[JetSki.STATE.length]] || null;
+  }
+
+  update(dt, world) {
+    this.boostTimer = Math.max(0, this.boostTimer - dt);
+    if (this.boostTimer === 0) this.boostBonus = 0;
+    this.crestTimer = Math.max(0, this.crestTimer - dt);
+    this.scrapeTimer = Math.max(0, this.scrapeTimer - dt);
+    this.bumpTimer = Math.max(0, this.bumpTimer - dt);
+    for (const timer of ["turboTimer", "spinTimer", "shieldTimer", "slowTimer"])
+      this[timer] = Math.max(0, this[timer] - dt);
+    this.input = this.spinTimer > 0 ? NO_CONTROLS : this.controls;
+    this.steer(dt, world);
+    this.drive(dt, world);
+    this.x += this.vx * dt;
+    this.z += this.vz * dt;
+    this.followCourse(dt, world);
+    this.vertical(dt, world);
+  }
+
+  /** Give a temporary raise to top speed plus an instant push. */
+  boost(time, bonus, kick) {
+    this.boostTimer = Math.max(this.boostTimer, time);
+    this.boostBonus = Math.max(this.boostBonus, bonus);
+    const speed = Math.max(this.speed, 1);
+    const pushed = Math.min(speed + kick, this.topSpeed + this.boostBonus);
+    const gain = Math.max(pushed, speed) / speed;      // never slows you down
+    this.vx *= gain;
+    this.vz *= gain;
+  }
+
+  /** Hit by a hazard: stop dead and lose the power meter. False if shielded. */
+  spinOut(world, cause, by) {
+    if (this.shieldTimer > 0) return false;
+    const S = CONFIG.items.spin;
+    this.spinTimer = S.time;
+    this.shieldTimer = S.time + S.shield;
+    this.vx *= 0.15;
+    this.vz *= 0.15;
+    this.turnVel = this.power = this.boostTimer = this.boostBonus = this.turboTimer = 0;
+    this.rampJump = false;
+    world.events.emit("spin", { ski: this, cause, by });
+    return true;
+  }
+
+  /** Steering builds and fades gradually; it needs speed or throttle to bite. */
+  steer(dt, world) {
+    const S = CONFIG.ski, input = this.input;
+    const authority = clamp(0.3 + 0.6 * Math.min(this.speed / 12, 1) + 0.1 * input.throttle, 0, 1);
+    const target = input.steer * S.maxTurn * authority * (this.airborne ? S.airControl : 1);
+    const response = this.airborne ? S.airTurnResponse : S.turnResponse;
+    this.turnVel += (target - this.turnVel) * damp(response, dt);
+    this.heading += this.turnVel * dt;
+    if (!input.steer && !this.airborne && this.speed > 2) {
+      const off = angleDiff(world.track.place(this.s + 4).heading, this.heading);
+      const assist = S.autoStraighten * (this.turboTimer > 0 ? CONFIG.items.turbo.assist : 1);
+      if (Math.abs(off) < S.autoStraightenMax) this.heading += off * damp(assist, dt);
+    }
+    this.heading = angleDiff(this.heading, 0);        // keep within -PI..PI
+  }
+
+  /** Split velocity into forward / sideways parts so the hull can slide. */
+  drive(dt, world) {
+    const S = CONFIG.ski, C = CONFIG.crest, I = CONFIG.items, input = this.input;
+    const fx = Math.sin(this.heading), fz = Math.cos(this.heading);
+    const rx = fz, rz = -fx;
+    let forward = this.vx * fx + this.vz * fz;
+    let side = this.vx * rx + this.vz * rz;
+
+    if (this.airborne) {
+      forward *= 1 - 0.04 * dt;                       // almost no air drag, no grip
+    } else {
+      const turbo = this.turboTimer > 0;
+      const boosting = turbo || this.boostTimer > 0;
+      const bonus = Math.max(this.boostTimer > 0 ? this.boostBonus : 0, turbo ? I.turbo.bonus : 0);
+      let cap = this.topSpeed + bonus;
+      if (this.slowTimer > 0) cap *= I.wave.slowFactor;
+      if (input.throttle && forward < cap) {
+        const ease = 1 - 0.4 * clamp(forward / cap, 0, 1);
+        forward = Math.min(cap, forward + S.accel * input.throttle * ease * dt);
+      }
+      if (boosting && forward < cap && this.spinTimer === 0)
+        forward = Math.min(cap, forward + (turbo ? I.turbo.accel : C.boostAccel) * dt);
+      if (!input.throttle && !boosting) forward -= forward * S.coastDrag * dt;
+      if (input.brake) forward = Math.max(0, forward - S.brake * dt);
+      if (forward > cap) forward = lerp(forward, cap, damp(1.8, dt));
+      if (this.spinTimer > 0) {                       // a spinning hull grinds to a halt
+        forward -= forward * damp(I.spin.drag, dt);
+        side -= side * damp(I.spin.drag, dt);
+      }
+
+      const scrubbed = side * damp(S.grip, dt);
+      side -= scrubbed;
+      if (input.throttle && forward < cap) forward += Math.abs(scrubbed) * S.driftCarry;
+    }
+
+    this.vx = fx * forward + rx * side;
+    this.vz = fz * forward + rz * side;
+    this.drift = this.airborne ? 0 : Math.abs(side);
+
+    // Wave slopes push the hull downhill (Hydro-Turbo skims straight over them).
+    if (!this.airborne && this.turboTimer === 0 && this.speed > 1) {
+      const g = world.waves.gradient(this.x, this.z, world.time);
+      this.vx -= g.x * S.waveForce * dt;
+      this.vz -= g.z * S.waveForce * dt;
+    }
+  }
+
+  /** Update course coordinates and keep the ski inside the shoreline. */
+  followCourse(dt, world) {
+    const track = world.track, B = CONFIG.shore;
+    const hit = track.locate(this.x, this.z);
+    const limit = track.halfWidth - CONFIG.ski.radius * 0.6;
+
+    if (Math.abs(hit.lateral) > limit) {
+      const here = track.place(hit.s);
+      const sign = Math.sign(hit.lateral);
+      const nx = here.dz * sign, nz = -here.dx * sign;        // points into the bank
+      const over = Math.abs(hit.lateral) - limit;
+      this.x -= nx * over;
+      this.z -= nz * over;
+      hit.lateral = sign * limit;
+
+      const into = this.vx * nx + this.vz * nz;
+      if (into > 0) {
+        this.vx -= nx * into * (1 + B.bounce);
+        this.vz -= nz * into * (1 + B.bounce);
+      }
+      // Turn a nose that points into the bank until it runs alongside.
+      if (Math.sin(this.heading) * nx + Math.cos(this.heading) * nz > 0) {
+        const forwards = Math.abs(angleDiff(here.heading, this.heading)) <= Math.PI / 2;
+        const along = forwards ? here.heading : here.heading + Math.PI;
+        this.heading += angleDiff(along, this.heading) * damp(B.deflect, dt);
+      }
+      if (this.altitude < 0.8) {
+        if (!this.scraping) world.events.emit("scrape", { ski: this });
+        this.scrapeTimer = 0.25;
+      }
+    }
+
+    if (this.scraping && !this.airborne) {
+      this.boostTimer = this.boostBonus = 0;
+      const slow = this.topSpeed * B.speedFactor;
+      if (this.speed > slow) {
+        const k = lerp(this.speed, slow, damp(B.drag, dt)) / this.speed;
+        this.vx *= k;
+        this.vz *= k;
+      }
+    }
+
+    this.progress += track.delta(hit.s, this.s);
+    this.s = hit.s;
+    this.lateral = hit.lateral;
+  }
+
+  /** Float on the surface, ride ramps, detect crests, fly and land. */
+  vertical(dt, world) {
+    const C = CONFIG.crest;
+    const water = world.waves.height(this.x, this.z, world.time);
+    if (!this.primed) {
+      this.primed = true;
+      this.y = this.lastWater = this.troughWater = water;
+    }
+
+    if (this.airborne) {
+      this.airTime += dt;
+      this.vy -= C.gravity * dt;
+      this.y += this.vy * dt;
+      this.altitude = this.y - water;
+      if (this.y <= water && this.vy < 0) this.land(water, world);
+    } else if (!this.rideRamp(water, world)) {
+      const rising = water > this.lastWater;
+      if (!rising) {
+        // The frame where "rising" flips to "falling" is the top of a wave.
+        const peak = this.lastWater;
+        const prominence = peak - this.troughWater;
+        if (this.wasRising && prominence >= C.minProminence && this.crestTimer === 0 &&
+            this.speed >= C.minSpeed && !this.scraping &&
+            this.turboTimer === 0 && this.spinTimer === 0) {
+          this.hitCrest(prominence, peak, world);
+          this.troughWater = water;
+        }
+        this.troughWater = Math.min(this.troughWater, water);
+      }
+      this.wasRising = rising;
+      if (!this.airborne) { this.y = water; this.altitude = 0; }
+    }
+    this.lastWater = water;
+  }
+
+  /** Climb a ramp and launch off its high end. Returns true while it applies. */
+  rideRamp(water, world) {
+    const J = CONFIG.jump;
+    const on = world.track.rampAt(this.x, this.z);
+    const was = this.onRamp;
+    if (on) {
+      this.onRamp = on.ramp;
+      this.altitude = 0;
+      this.y = water + on.ramp.height * (on.along / on.ramp.length + 0.5);
+      return true;
+    }
+    if (!was) return false;
+    this.onRamp = null;
+    this.troughWater = water;
+    this.wasRising = false;
+    const dx = this.x - was.x, dz = this.z - was.z;
+    const offTheLip = dx * was.dx + dz * was.dz > was.length / 2;   // not off a side
+    const runSpeed = this.vx * was.dx + this.vz * was.dz;
+    if (!offTheLip || runSpeed < J.minSpeed) return false;
+    this.airborne = true;
+    this.rampJump = true;
+    this.airTime = 0;
+    this.y = water + was.height;
+    this.altitude = was.height;
+    this.vy = clamp(3.5 + runSpeed * 0.11, 5, 7.5);
+    world.events.emit("rampLaunch", { ski: this });
+    return true;
+  }
+
+  land(water, world) {
+    const impact = -this.vy, J = CONFIG.jump;
+    this.airborne = false;
+    this.y = water;
+    this.vy = this.altitude = 0;
+    this.troughWater = water;
+    this.wasRising = false;
+    this.crestTimer = CONFIG.crest.cooldown;
+    world.events.emit("land", { ski: this, impact, airTime: this.airTime });
+    if (this.rampJump) {
+      this.rampJump = false;
+      this.boost(J.boostTime, J.boostBonus, J.boostKick);
+      world.events.emit("rampBoost", { ski: this });
+    }
+  }
+
+  hitCrest(prominence, peak, world) {
+    const C = CONFIG.crest;
+    this.crestTimer = C.cooldown;
+    this.boost(C.boostTime, C.boostBonus, C.boostKick);
+
+    if (this.speed >= C.airSpeed && !world.track.nearRamp(this.x, this.z)) {
+      this.airborne = true;
+      this.airTime = 0;
+      this.y = peak;
+      this.vy = clamp(2.5 + prominence * 2 + (this.speed - C.airSpeed) * 0.18, 3.5, 7);
+      world.events.emit("launch", { ski: this });
+    } else {
+      world.events.emit("boost", { ski: this });
+    }
+  }
+}
+
+JetSki.STATE = ["x","y","z","vx","vy","vz","heading","turnVel","airborne","airTime",
+  "altitude","boostTimer","boostBonus","crestTimer","drift","scrapeTimer","bumpTimer",
+  "rampJump","lastWater","troughWater","wasRising","primed","s","lateral","progress",
+  "pace","power","nextBuoy","lapsDone","lapStart","lapTimes","finishTime","item",
+  "itemRoll","itemAge","turboTimer","spinTimer","shieldTimer","slowTimer"];
+
+/* ----------------------------------------------------------------- 7. ITEMS */
+/* To add an item: give it an entry here, an odds value in CONFIG.items, and an
+   icon in ITEM_ICONS (section 13). use() runs when its owner presses Space. */
+const ITEM_TYPES = {
+  turbo: {
+    name: "HYDRO-TURBO", shade: INK.yellow,
+    use(ski) {
+      const T = CONFIG.items.turbo;
+      ski.turboTimer = T.time;
+      ski.slowTimer = 0;
+      // Instant burst: jump straight to turbo speed along the nose.
+      const speed = Math.max(ski.speed, ski.topSpeed + T.bonus);
+      ski.vx = Math.sin(ski.heading) * speed;
+      ski.vz = Math.cos(ski.heading) * speed;
+    }
+  },
+  torpedo: { name: "TORPEDO",    shade: INK.red,  use(ski, items) { items.fireTorpedo(ski); } },
+  mine:    { name: "SEA MINE",   shade: INK.mine, use(ski, items) { items.dropMine(ski); } },
+  wave:    { name: "TIDAL WAVE", shade: INK.wave, use(ski, items) { items.sendWave(ski); } }
+};
+
+/* Everything item-related that lives in the water. Online, only the host runs
+   this (it uses random numbers) and guests copy the results. */
+class ItemSystem {
+  constructor(world) {
+    this.world = world;
+    this.random = Math.random;
+    const I = CONFIG.items, track = world.track;
+    this.boxes = I.rows.flatMap(s => I.across.map(share =>
+      ({ ...track.place(s, share * track.halfWidth), timer: 0 })));
+    this.nextId = 1;
+    this.reset();
+  }
+  reset() {
+    for (const box of this.boxes) box.timer = 0;
+    this.torpedoes = [];
+    this.mines = [];
+    this.waves = [];
+  }
+
+  /** Call after the skis have moved. */
+  update(dt) {
+    if (this.world.race.phase !== "racing") return;
+    for (const ski of this.world.players.values()) this.handleHolder(ski, dt);
+    this.updateBoxes(dt);
+    this.updateTorpedoes(dt);
+    this.updateMines(dt);
+    this.updateWaves(dt);
+  }
+
+  /** Racers that hazards can still affect. */
+  targets() { return [...this.world.players.values()].filter(s => !s.finished); }
+
+  handleHolder(ski, dt) {
+    if (!ski.item || ski.finished) return;
+    if (ski.itemRoll > 0) { ski.itemRoll = Math.max(0, ski.itemRoll - dt); return; }
+    ski.itemAge += dt;
+    if (!ski.controls.item || ski.spinTimer > 0) return;
+    const type = ski.item;
+    ski.item = null;
+    ITEM_TYPES[type].use(ski, this);
+    this.world.events.emit("itemUse", { ski, type });
+  }
+
+  randomItem() {
+    const odds = Object.entries(CONFIG.items.odds);
+    let pick = this.random() * odds.reduce((sum, [, n]) => sum + n, 0);
+    for (const [type, n] of odds) if ((pick -= n) < 0) return type;
+    return odds[0][0];
+  }
+
+  updateBoxes(dt) {
+    const I = CONFIG.items, reach = CONFIG.ski.radius + I.reach;
+    for (const box of this.boxes) {
+      if (box.timer > 0) { box.timer = Math.max(0, box.timer - dt); continue; }
+      for (const ski of this.targets()) {
+        if (ski.altitude > 1.5 || Math.hypot(ski.x - box.x, ski.z - box.z) > reach) continue;
+        box.timer = I.respawn;
+        this.world.events.emit("boxBreak", { ski, box });
+        if (!ski.item) {                       // already holding one: box just breaks
+          ski.item = this.randomItem();
+          ski.itemRoll = I.roll;
+          ski.itemAge = 0;
+          this.world.events.emit("itemGet", { ski, type: ski.item });
+        }
+        break;
+      }
+    }
+  }
+
+  /* ---- Homing Torpedo: travels in course coordinates, so it never beaches. */
+  fireTorpedo(owner) {
+    const track = this.world.track, s = mod(owner.s + 2, track.length);
+    const shot = { id: this.nextId++, owner, s, lateral: owner.lateral, age: 0, target: null };
+    Object.assign(shot, track.place(shot.s, shot.lateral));
+    this.torpedoes.push(shot);
+  }
+
+  /** Closest racer in front of the torpedo, measured along the course. */
+  nearestAhead(shot) {
+    let best = null, range = CONFIG.items.torpedo.lockRange;
+    for (const ski of this.targets()) {
+      if (ski === shot.owner) continue;
+      const gap = this.world.track.delta(ski.s, shot.s);
+      if (gap > -0.5 && gap < range) { best = ski; range = gap; }
+    }
+    return best;
+  }
+
+  updateTorpedoes(dt) {
+    const T = CONFIG.items.torpedo, track = this.world.track;
+    const limit = track.halfWidth - 0.6;
+    for (const shot of this.torpedoes) {
+      shot.age += dt;
+      const t = shot.target;
+      if (!t || t.finished || track.delta(t.s, shot.s) < -2) shot.target = this.nearestAhead(shot);
+      if (shot.target) {
+        // Turn harder as it closes in, so it is lined up by the time it arrives.
+        const off = shot.target.lateral - shot.lateral;
+        const gap = Math.max(track.delta(shot.target.s, shot.s), 1);
+        const rate = Math.max(T.homing, Math.abs(off) * T.speed / gap);
+        shot.lateral += clamp(off, -rate * dt, rate * dt);
+      }
+      shot.lateral = clamp(shot.lateral, -limit, limit);
+      const from = shot.s, step = T.speed * dt;
+      shot.s = mod(shot.s + step, track.length);
+      Object.assign(shot, track.place(shot.s, shot.lateral));
+      this.world.effects.add({ x: shot.x - shot.dx, y: 0, z: shot.z - shot.dz, life: 0.3 });
+
+      // Swept test, so a fast torpedo cannot skip past a racer between steps.
+      for (const ski of this.targets()) {
+        if (ski === shot.owner || ski.altitude > 1.6 || ski.shieldTimer > 0) continue;
+        const gap = track.delta(ski.s, from);
+        if (gap < -1.2 || gap > step + 1.2) continue;
+        if (Math.abs(ski.lateral - shot.lateral) > T.hitWidth) continue;
+        ski.spinOut(this.world, "torpedo", shot.owner);
+        shot.age = Infinity;
+        break;
+      }
+    }
+    this.torpedoes = this.torpedoes.filter(shot => shot.age < T.life);
+  }
+
+  /* ---- Sea Mine */
+  dropMine(owner) {
+    const track = this.world.track;
+    const hit = track.locate(owner.x - Math.sin(owner.heading) * 3.8,
+                             owner.z - Math.cos(owner.heading) * 3.8);
+    const limit = track.halfWidth - 1;
+    this.mines.push({ ...track.place(hit.s, clamp(hit.lateral, -limit, limit)),
+                      id: this.nextId++, owner, age: 0 });
+    if (this.mines.length > CONFIG.items.mine.max) this.mines.shift();
+  }
+
+  updateMines(dt) {
+    const M = CONFIG.items.mine, reach = CONFIG.ski.radius + M.radius;
+    for (const mine of this.mines) {
+      mine.age += dt;
+      if (mine.age < M.arm) continue;
+      for (const ski of this.targets()) {
+        if (ski.altitude > 1.2 || Math.hypot(ski.x - mine.x, ski.z - mine.z) > reach) continue;
+        if (!ski.spinOut(this.world, "mine", mine.owner)) continue;
+        mine.age = Infinity;
+        break;
+      }
+    }
+    this.mines = this.mines.filter(mine => mine.age < M.life);
+  }
+
+  /* ---- Tidal Wave: a wall of water across the full width, rolling forward. */
+  sendWave(owner) {
+    this.waves.push({ id: this.nextId++, owner, s: mod(owner.s + 3, this.world.track.length),
+                      age: 0, hit: new Set() });
+  }
+
+  updateWaves(dt) {
+    const W = CONFIG.items.wave, track = this.world.track;
+    for (const wave of this.waves) {
+      wave.age += dt;
+      const from = wave.s, step = W.speed * dt;
+      wave.s = mod(wave.s + step, track.length);
+      for (const ski of this.targets()) {
+        if (ski === wave.owner || wave.hit.has(ski)) continue;
+        const gap = track.delta(ski.s, from);
+        if (gap < 0 || gap > step) continue;             // the front has not crossed it
+        wave.hit.add(ski);
+        this.wash(ski, wave);
+      }
+    }
+    this.waves = this.waves.filter(wave => wave.age < W.life);
+  }
+
+  /** Shove a racer sideways and slow it. Jumps, turbo and shields avoid it. */
+  wash(ski, wave) {
+    const W = CONFIG.items.wave;
+    if (ski.altitude > 1.5 || ski.turboTimer > 0 || ski.shieldTimer > 0) return;
+    const here = this.world.track.place(ski.s);
+    // Push toward the side with more room, so it ruins the line more than it beaches.
+    const side = Math.abs(ski.lateral) > 1 ? -Math.sign(ski.lateral) : (this.random() < 0.5 ? -1 : 1);
+    ski.vx = ski.vx * W.speedKeep + here.dz * side * W.push;
+    ski.vz = ski.vz * W.speedKeep - here.dx * side * W.push;
+    ski.turnVel += side * 1.2;
+    ski.slowTimer = W.slowTime;
+    ski.boostTimer = ski.boostBonus = 0;
+    this.world.events.emit("washed", { ski, by: wave.owner });
+  }
+}
+
+/* -------------------------------------------------------------------- 8. AI */
+/* Follows a racing line through the buoys (and over the ramps, if it likes). */
+class AIDriver {
+  constructor(track, profile) {
+    this.track = track;
+    this.profile = profile;
+    const points = track.buoys.map(b => ({
+      from: b.s - 7, to: b.s + 2, buoy: b,
+      lateral: b.lateral + (b.color === "red" ? 3.5 : -3.5)
+    }));
+    for (const r of track.ramps) {
+      const detour = r.lateral + (r.lateral > 0 ? -1 : 1) * (r.width / 2 + 2.5);
+      points.push({ from: r.s - 20, to: r.s + 4, lateral: profile.takesRamps ? r.lateral : detour });
+    }
+    this.line = points.sort((a, b) => a.from - b.from);
+  }
+
+  /** Desired lateral offset at course position s. */
+  lineAt(s, ski) {
+    const L = this.track.length, line = this.line;
+    s = mod(s, L);
+    let i = line.findIndex(p => p.to >= s);
+    const wrapped = i < 0;
+    if (wrapped) i = 0;
+    const next = line[i], prev = line[mod(i - 1, line.length)];
+    const from = next.from + (wrapped ? L : 0);
+    const prevTo = prev.to - (i === 0 && !wrapped ? L : 0);
+    const target = this.lateralFor(next, ski);
+    if (s >= from) return target;
+    return lerp(this.lateralFor(prev, ski), target, smoothstep(prevTo, from, s));
+  }
+
+  /** Occasionally aim for the wrong side of a buoy. */
+  lateralFor(point, ski) {
+    if (!point.buoy) return point.lateral;
+    const missed = hash2(ski.lapsDone * 101 + point.buoy.index, this.profile.seed) < this.profile.missRate;
+    return missed ? 2 * point.buoy.lateral - point.lateral : point.lateral;
+  }
+
+  /** Decide whether to press Space. Waits a moment, then looks for a chance. */
+  wantsItem(ski, world) {
+    if (!world || !ski.item || ski.itemRoll > 0 || ski.itemAge < 1.2) return false;
+    let ahead = Infinity, behind = Infinity;
+    for (const other of world.players.values()) {
+      if (other === ski || other.finished) continue;
+      const gap = this.track.delta(other.s, ski.s);
+      if (gap > 0) ahead = Math.min(ahead, gap);
+      else behind = Math.min(behind, -gap);
+    }
+    // A torpedo with nothing to chase is wasted, so hold that one longer.
+    const patience = ski.itemAge > (ski.item === "torpedo" ? 15 : 7);
+    if (ski.item === "turbo") return patience || this.bendAhead(ski.s, 60) < 0.6;
+    if (ski.item === "mine")  return patience || behind < 35;
+    return patience || ahead < 100;                       // torpedo and wave
+  }
+
+  /** How much the course turns (radians) over the next stretch. */
+  bendAhead(s, distance) {
+    return Math.abs(angleDiff(this.track.place(s + 8 + distance).heading,
+                              this.track.place(s + 8).heading));
+  }
+
+  read(ski, world) {
+    const look = 8 + ski.speed * 0.3;
+    const lateral = this.lineAt(ski.s + 10 + ski.speed * 0.4, ski);
+    const aim = this.track.place(ski.s + look, lateral);
+    const desired = Math.atan2(aim.x - ski.x, aim.z - ski.z);
+    // Steer for where the hull is actually going, not just where it points.
+    const course = ski.speed > 4 ? Math.atan2(ski.vx, ski.vz) : ski.heading;
+    const error = angleDiff(desired, ski.heading) + 0.5 * angleDiff(desired, course);
+    // Twisting hard in mid-air only causes a sideways landing.
+    const steer = clamp(error * 2.6 - ski.turnVel * 0.35, -1, 1) * (ski.airborne ? 0.35 : 1);
+    // Lift off for sharp corners ahead, or when badly out of line.
+    const bend = this.bendAhead(ski.s, ski.speed);
+    const tooFast = ski.speed > 29 && (bend > 0.75 || Math.abs(error) > 0.45);
+    const throttle = tooFast || (Math.abs(error) > 0.9 && ski.speed > 16) ? 0 : 1;
+    return { throttle, brake: 0, steer, item: this.wantsItem(ski, world) };
+  }
+
+  /** Pop a wedged racer back onto the course. */
+  unstick(dt, ski) {
+    ski.stuckTime = ski.speed < 3 && ski.spinTimer === 0 ? ski.stuckTime + dt : 0;
+    if (ski.stuckTime > 2.5) {
+      ski.spawn(this.track, ski.progress, 0);
+      ski.vx = ski.vz = ski.turnVel = ski.stuckTime = 0;
+    }
+  }
+}
+
+/* ------------------------------------------------------------------ 9. RACE */
+/* Rules only: it reads racer positions and never moves anyone. */
+class Race {
+  constructor(world) { this.world = world; this.reset(); }
+  reset() {
+    this.phase = "ready";             // "ready" -> "countdown" -> "racing"
+    this.countdown = CONFIG.race.countdown;
+    this.clock = 0;
+    this.order = null;                // set on guests: the host's standings
+  }
+  get laps() { return CONFIG.race.laps; }
+  start() { if (this.phase === "ready") this.phase = "countdown"; }
+
+  /** Advance timers. Call before the skis move. */
+  tick(dt) {
+    if (this.phase === "countdown") {
+      this.countdown -= dt;
+      if (this.countdown <= 0) {
+        this.phase = "racing";
+        this.world.events.emit("go", {});
+      }
+    } else if (this.phase === "racing") this.clock += dt;
+  }
+
+  /** Judge one ski. Call after it has moved. */
+  judge(ski, dt) {
+    if (this.phase !== "racing" || ski.finished) return;
+    this.judgeBuoys(ski);
+    this.judgeLaps(ski);
+    const here = this.world.track.place(ski.s);
+    const backwards = ski.vx * here.dx + ski.vz * here.dz < -3;
+    ski.wrongWayTime = backwards ? ski.wrongWayTime + dt : 0;
+  }
+
+  /** Global buoy number k (counting across laps) -> its buoy and course progress. */
+  buoyTarget(k) {
+    const track = this.world.track, n = track.buoys.length;
+    if (k >= n * this.laps) return null;
+    const buoy = track.buoys[k % n];
+    return { buoy, progress: Math.floor(k / n) * track.length + buoy.s };
+  }
+
+  /** A buoy is judged the moment the ski draws level with it. */
+  judgeBuoys(ski) {
+    let next;
+    while ((next = this.buoyTarget(ski.nextBuoy)) && ski.progress >= next.progress) {
+      const { buoy } = next;
+      const ok = buoy.color === "red" ? ski.lateral > buoy.lateral : ski.lateral < buoy.lateral;
+      ski.power = ok ? Math.min(CONFIG.power.levels, ski.power + 1) : 0;
+      ski.nextBuoy++;
+      this.world.events.emit("buoy", { ski, buoy, ok });
+    }
+  }
+
+  judgeLaps(ski) {
+    const L = this.world.track.length;
+    const line = (ski.lapsDone + 1) * L;
+    if (ski.progress < line) return;
+    // Interpolate back to the instant the line was crossed.
+    const time = this.clock - (ski.progress - line) / Math.max(ski.speed, 1);
+    ski.lapTimes = [...ski.lapTimes, time - ski.lapStart];
+    ski.lapStart = time;
+    ski.lapsDone++;
+    this.world.events.emit("lap", { ski, lapTime: ski.lapTimes[ski.lapsDone - 1] });
+    if (ski.lapsDone >= this.laps) {
+      ski.finishTime = time;
+      this.world.events.emit("finish", { ski });
+    }
+  }
+
+  standings() {
+    if (this.order) return [...this.order];
+    return [...this.world.players.values()].sort((a, b) => {
+      if (a.finished || b.finished)
+        return (a.finished ? a.finishTime : Infinity) - (b.finished ? b.finishTime : Infinity);
+      return b.progress - a.progress;
+    });
+  }
+}
+
+/* --------------------------------------------------------------- 10. EFFECTS */
+class Effects {
+  constructor(world) {
+    this.list = [];
+    world.events.on("land",       ({ ski, impact }) => this.splash(ski, Math.round(impact * 5)));
+    world.events.on("launch",     ({ ski }) => this.splash(ski, 14));
+    world.events.on("rampLaunch", ({ ski }) => this.splash(ski, 20));
+    world.events.on("boost",      ({ ski }) => this.splash(ski, 10));
+    world.events.on("bump",       ({ ski }) => this.splash(ski, 10));
+    world.events.on("scrape",     ({ ski }) => this.splash(ski, 8));
+    world.events.on("spin",       ({ ski }) => this.splash(ski, 30));
+    world.events.on("washed",     ({ ski }) => this.splash(ski, 24));
+    world.events.on("itemUse",    ({ ski }) => this.splash(ski, 8));
+    world.events.on("boxBreak",   ({ box }) =>
+      this.splash({ x: box.x, y: 0.8, z: box.z, vx: 0, vz: 0 }, 10));
+  }
+  add(p) { if (this.list.length < 600) this.list.push({ vx: 0, vy: 0, vz: 0, age: 0, ...p }); }
+  splash(ski, count) {
+    for (let i = 0; i < count; i++) {
+      this.add({
+        x: ski.x + (Math.random() - 0.5) * 1.6, y: ski.y, z: ski.z + (Math.random() - 0.5) * 1.6,
+        vx: ski.vx * 0.7 + (Math.random() - 0.5) * 7, vy: 1.5 + Math.random() * 4,
+        vz: ski.vz * 0.7 + (Math.random() - 0.5) * 7,
+        life: 0.35 + Math.random() * 0.35, spray: true
+      });
+    }
+  }
+  /** Continuous wake, drift spray and scrape debris behind one ski. */
+  trail(ski) {
+    if (ski.airborne || ski.speed < 4) return;
+    const fx = Math.sin(ski.heading), fz = Math.cos(ski.heading);
+    for (const side of [-1, 1]) {
+      if (Math.random() > ski.speed / 40) continue;
+      this.add({
+        x: ski.x - fx * 0.8 + fz * side * 0.5, y: 0, z: ski.z - fz * 0.8 - fx * side * 0.5,
+        vx: fz * side * 1.8, vz: -fx * side * 1.8, life: 0.55, spray: false
+      });
+    }
+    if (ski.drift > 3.5 && Math.random() < 0.8) {
+      const dir = Math.sign(ski.turnVel) || 1;          // spray flies to the outside
+      const push = -dir * (2 + Math.random() * 4);
+      this.add({
+        x: ski.x - fz * dir * 0.7, y: ski.y + 0.2, z: ski.z + fx * dir * 0.7,
+        vx: ski.vx * 0.85 + fz * push, vy: 1 + Math.random() * 2.5, vz: ski.vz * 0.85 - fx * push,
+        life: 0.4, spray: true
+      });
+    }
+    if (ski.scraping && Math.random() < 0.7) this.splash(ski, 1);
+    if (ski.turboTimer > 0) {                          // twin rooster tails
+      for (const side of [-1, 1]) {
+        this.add({
+          x: ski.x - fx * 1.5 + fz * side * 0.7, y: ski.y + 0.1, z: ski.z - fz * 1.5 - fx * side * 0.7,
+          vx: ski.vx * 0.75 + fz * side * 2, vy: 2 + Math.random() * 3,
+          vz: ski.vz * 0.75 - fx * side * 2, life: 0.3, spray: true
+        });
+      }
+    }
+  }
+  update(dt) {
+    for (const p of this.list) {
+      p.age += dt;
+      if (p.spray) p.vy -= 12 * dt;
+      p.x += p.vx * dt; p.y += p.vy * dt; p.z += p.vz * dt;
+    }
+    this.list = this.list.filter(p => p.age < p.life);
+  }
+}
+
+/* ---------------------------------------------------------------- 11. WORLD */
+/**
+ * Fill the grid: humans first (in join order), then CPUs up to the minimum field.
+ * humans: [{id, name}]. Pass a random function to shuffle the starting slots.
+ */
+function buildRoster(humans, random = null) {
+  const G = CONFIG.grid;
+  const count = Math.max(G.minRacers, humans.length);
+  const slots = [...(count > G.single.length ? G.double.slice(0, count) : G.single)];
+  if (random) {
+    for (let i = slots.length - 1; i > 0; i--) {
+      const j = Math.floor(random() * (i + 1));
+      [slots[i], slots[j]] = [slots[j], slots[i]];
+    }
+  }
+  return Array.from({ length: count }, (_, i) => {
+    const human = humans[i], bot = i - humans.length;
+    const [progress, lateral] = slots[i];
+    const racer = human
+      ? { id: human.id, name: human.name, bot: -1, pace: 1 }
+      : { id: `cpu${bot + 1}`, name: CONFIG.ai[bot].name, bot, pace: CONFIG.ai[bot].pace };
+    return { ...racer, digit: String(i + 1), progress, lateral };
+  });
+}
+
+class World {
+  constructor() {
+    this.events = new EventBus();
+    this.waves = new WaveField(CONFIG.waves);
+    this.track = new Track(CONFIG.course);
+    this.effects = new Effects(this);
+    this.race = new Race(this);
+    this.items = new ItemSystem(this);
+    this.localId = "local";
+    this.players = new Map();       // id -> JetSki, in grid-slot order
+    this.drivers = new Map();       // id -> AIDriver, for CPU racers only
+    this.autopilot = new AIDriver(this.track, { missRate: 0, takesRamps: false, seed: 1 });
+    this.time = 0;
+    this.reset();
+  }
+  get local() { return this.players.get(this.localId); }
+
+  /** A solo race: you against CPUs. */
+  reset() { this.setup(buildRoster([{ id: "local", name: "YOU" }]), "local"); }
+
+  /** Line up the racers in `roster` (see buildRoster) ready to start. */
+  setup(roster, localId) {
+    this.localId = localId;
+    this.players.clear();
+    this.drivers.clear();
+    this.race.reset();
+    for (const entry of roster) {
+      const isAI = entry.bot >= 0;
+      const ski = new JetSki(entry.id, { name: entry.name, digit: entry.digit, isAI });
+      ski.pace = entry.pace;
+      ski.spawn(this.track, entry.progress, entry.lateral);
+      ski.y = this.waves.height(ski.x, ski.z, this.time);
+      this.players.set(ski.id, ski);
+      if (isAI) this.drivers.set(ski.id, new AIDriver(this.track, CONFIG.ai[entry.bot]));
+    }
+    this.items.reset();
+    this.effects.list = [];
+    this.camera = { x: 0, y: CONFIG.camera.height, z: 0, yaw: this.local.heading };
+    this.updateCamera(0);
+  }
+
+  step(dt, localControls) {
+    this.time += dt;
+    this.race.tick(dt);
+    const racing = this.race.phase === "racing";
+    for (const ski of this.players.values()) {
+      const driver = this.drivers.get(ski.id);
+      if (!racing) ski.controls = NO_CONTROLS;
+      else if (ski.finished) {
+        ski.pace = 0.65;                                   // victory cruise
+        ski.controls = (driver || this.autopilot).read(ski);
+      } else if (driver) ski.controls = driver.read(ski, this);
+      else if (ski === this.local) ski.controls = localControls;
+      // Remote players: the network layer has already set their controls.
+      ski.update(dt, this);
+      if (racing && driver) driver.unstick(dt, ski);
+    }
+    this.collide();
+    this.items.update(dt);
+    for (const ski of this.players.values()) {
+      this.race.judge(ski, dt);
+      this.effects.trail(ski);
+    }
+    this.effects.update(dt);
+    this.updateCamera(dt);
+  }
+
+  /** Equal-mass circle collisions between skis. */
+  collide() {
+    const skis = [...this.players.values()];
+    const min = CONFIG.ski.radius * 2;
+    for (let i = 0; i < skis.length; i++) {
+      for (let j = i + 1; j < skis.length; j++) {
+        const a = skis[i], b = skis[j];
+        const dx = b.x - a.x, dz = b.z - a.z, dist = Math.hypot(dx, dz);
+        if (dist >= min || Math.abs(a.y - b.y) > 1.2) continue;   // jumped clean over
+        const nx = dist > 1e-4 ? dx / dist : 1, nz = dist > 1e-4 ? dz / dist : 0;
+        const push = (min - dist) / 2;
+        a.x -= nx * push; a.z -= nz * push;
+        b.x += nx * push; b.z += nz * push;
+        const closing = (a.vx - b.vx) * nx + (a.vz - b.vz) * nz;
+        if (closing <= 0) continue;
+        const impulse = closing * (1 + CONFIG.collision.restitution) / 2;
+        a.vx -= nx * impulse; a.vz -= nz * impulse;
+        b.vx += nx * impulse; b.vz += nz * impulse;
+        if (closing > 1.5) {
+          for (const [ski, other] of [[a, b], [b, a]]) {
+            if (ski.bumpTimer > 0) continue;
+            ski.bumpTimer = 0.5;
+            this.events.emit("bump", { ski, other, force: closing });
+          }
+        }
+      }
+    }
+  }
+
+  /** Chase camera: sits behind the ski and swings round a little late. */
+  updateCamera(dt) {
+    const me = this.local, cam = this.camera, C = CONFIG.camera;
+    cam.yaw = angleDiff(cam.yaw + angleDiff(me.heading, cam.yaw) * damp(C.turnFollow, dt), 0);
+    const bob = (me.y - me.altitude) * 0.3 + me.altitude * 0.2;
+    cam.y += (C.height + bob - cam.y) * damp(4, dt);
+    cam.x = me.x - Math.sin(cam.yaw) * C.back;
+    cam.z = me.z - Math.cos(cam.yaw) * C.back;
+  }
+}
+
+/* --------------------------------------------------------- 12. ASCII SCREEN */
+class AsciiScreen {
+  constructor(canvas) {
+    this.canvas = canvas;
+    this.ctx = canvas.getContext("2d");
+    this.cols = CONFIG.screen.cols;
+    this.rows = CONFIG.screen.rows;
+    const n = this.cols * this.rows;
+    this.chars = new Array(n).fill(" ");
+    this.shade = new Uint8Array(n);
+    this.depth = new Float32Array(n);
+    this.atlas = document.createElement("canvas");
+    addEventListener("resize", () => this.resize());
+    this.resize();
+  }
+  resize() {
+    const dpr = window.devicePixelRatio || 1, A = CONFIG.screen.cellAspect;
+    let cw = Math.max(3, Math.floor(Math.min(
+      (innerWidth * dpr) / this.cols, (innerHeight * dpr) / (this.rows * A))));
+    // Rounding the cell height up must not push the bottom rows off screen.
+    while (cw > 3 && Math.round(cw * A) * this.rows > innerHeight * dpr) cw--;
+    this.cw = cw;
+    this.ch = Math.round(cw * A);
+    this.canvas.width = cw * this.cols;
+    this.canvas.height = this.ch * this.rows;
+    this.canvas.style.width = this.canvas.width / dpr + "px";
+    this.canvas.style.height = this.canvas.height / dpr + "px";
+    this.font = `bold ${Math.round(this.ch * 0.92)}px "Courier New", ui-monospace, monospace`;
+    this.buildAtlas();
+  }
+  /** Pre-render every printable ASCII glyph in every shade (much faster than fillText). */
+  buildAtlas() {
+    const { cw, ch, atlas } = this;
+    atlas.width = cw * 95;
+    atlas.height = ch * CONFIG.colors.shades.length;
+    const g = atlas.getContext("2d");
+    g.font = this.font;
+    g.textAlign = "center";
+    g.textBaseline = "middle";
+    CONFIG.colors.shades.forEach((color, s) => {
+      g.fillStyle = color;
+      for (let i = 0; i < 95; i++) {
+        g.save();
+        g.beginPath(); g.rect(i * cw, s * ch, cw, ch); g.clip();
+        g.fillText(String.fromCharCode(32 + i), i * cw + cw / 2, s * ch + ch / 2);
+        g.restore();
+      }
+    });
+  }
+  clear() { this.chars.fill(" "); this.shade.fill(1); this.depth.fill(Infinity); }
+  set(c, r, char, shade = 1, depth = 0) {
+    if (c < 0 || r < 0 || c >= this.cols || r >= this.rows) return;
+    const i = r * this.cols + c;
+    this.chars[i] = char; this.shade[i] = shade; this.depth[i] = depth;
+  }
+  /** Like set(), but hidden where something nearer is already drawn. */
+  plot(c, r, char, shade, depth) {
+    if (c < 0 || r < 0 || c >= this.cols || r >= this.rows) return;
+    if (this.depth[r * this.cols + c] >= depth - 1.5) this.set(c, r, char, shade, depth);
+  }
+  /**
+   * Stamp multi-line art, bottom-centred on (col,row). Spaces inside the outline
+   * are opaque; outside they are clear.
+   */
+  stamp(lines, col, row, shade, depth) {
+    lines.forEach((line, j) => {
+      const r = row - lines.length + 1 + j;
+      const left = col - (line.length >> 1);
+      const first = line.search(/\S/), last = line.trimEnd().length - 1;
+      if (first < 0) return;
+      for (let i = first; i <= last; i++) this.plot(left + i, r, line[i], shade, depth);
+    });
+  }
+  glyph(char, shade, c, r) {
+    const code = char.charCodeAt(0) - 32;
+    if (code <= 0 || code > 94) return;
+    const { cw, ch } = this;
+    this.ctx.drawImage(this.atlas, code * cw, shade * ch, cw, ch, c * cw, r * ch, cw, ch);
+  }
+  flush() {
+    this.ctx.fillStyle = CONFIG.colors.bg;
+    this.ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
+    for (let r = 0, i = 0; r < this.rows; r++)
+      for (let c = 0; c < this.cols; c++, i++) this.glyph(this.chars[i], this.shade[i], c, r);
+  }
+  /** Draw text straight to the canvas, on top of everything (HUD). */
+  text(str, c, r, shade = 1, opaque = true) {
+    if (opaque) {
+      this.ctx.fillStyle = CONFIG.colors.bg;
+      this.ctx.fillRect(c * this.cw, r * this.ch, str.length * this.cw, this.ch);
+    }
+    for (let i = 0; i < str.length; i++) this.glyph(str[i], shade, c + i, r);
+  }
+  center(str, r, shade = 1) { this.text(str, (this.cols - str.length) >> 1, r, shade); }
+}
+
+/* ------------------------------------------------------------------ 13. ART */
+/** Mirror ASCII art horizontally, swapping directional characters. */
+function mirror(lines) {
+  const swap = { "/": "\\", "\\": "/", "(": ")", ")": "(", "<": ">", ">": "<", "[": "]", "]": "[" };
+  return lines.map(l => [...l].reverse().map(ch => swap[ch] || ch).join(""));
+}
+
+const SKI_STRAIGHT = [
+  "       O       ",
+  "     _/#\\_     ",
+  "    / |#| \\    ",
+  "   '  |#|  '   ",
+  "    __/^\\__    ",
+  "  _/ /___\\ \\_  ",
+  " /    [=]    \\ ",
+  " \\___|||||___/ "
+];
+const SKI_LEFT = [
+  "   O           ",
+  "   \\#\\__       ",
+  "    \\###\\      ",
+  "     \\##\\_     ",
+  "    __\\  \\__   ",
+  "  _/ /___/ /_  ",
+  " /    [=]    / ",
+  " \\___/////___\\ "
+];
+const SKI_SIDE = [
+  "               ",
+  "        O      ",
+  "       /#\\__   ",
+  "      /##/     ",
+  "   ___|##|___  ",
+  "  /          \\_ ",
+  " <__   [=]     \\",
+  "    \\_________/ "
+];
+const SKI_ART = { straight: SKI_STRAIGHT, left: SKI_LEFT, right: mirror(SKI_LEFT) };
+/* Smaller on-grid sprites for rivals further off ("=" becomes their number). */
+const SKI_COMPACT = [
+  "     O     ",
+  "   _/#\\_   ",
+  "  ' |#| '  ",
+  "  __/^\\__  ",
+  " /  [=]  \\ ",
+  " \\__|||__/ "
+];
+const SKI_MID = [
+  "   O   ",
+  " _/#\\_ ",
+  " /[=]\\ ",
+  " \\_|_/ "
+];
+/* Frames shown in turn while a ski spins out. */
+const SKI_SPIN = [SKI_STRAIGHT, SKI_LEFT, SKI_SIDE, SKI_STRAIGHT, mirror(SKI_SIDE), mirror(SKI_LEFT)];
+
+/* Held-item pictures for the HUD: three lines, up to 10 characters wide. */
+const ITEM_ICONS = {
+  turbo:   ["  >>>>    ", "    >>>>  ", "  >>>>    "],
+  torpedo: ["    /\\    ", "   |##|   ", "   /**\\   "],
+  mine:    ["  \\ | /   ", " --(@)--  ", "  / | \\   "],
+  wave:    ["    .--.  ", "  .'  _)  ", "~'~~~~~~~ "]
+};
+
+/* Drawable course objects. sprite(distance) returns lines of text; the distance
+   is already divided by DETAIL, so finer screens keep detailed art for longer. */
+const ENTITY_TYPES = {
+  box: {
+    shade: INK.box,
+    sprite: d => d < 15 ? [".-------.", "|  .-.  |", "|    /  |", "|   |   |", "|   o   |", "'-------'"]
+               : d < 32 ? [".---.", "| ? |", "'---'"] : d < 70 ? ["[?]"] : ["?"]
+  },
+  mine: {
+    shade: INK.mine,
+    sprite: d => d < 15 ? ["      |      ", "  \\  _|_  /  ", " ---(@@@)--- ", "  /   |   \\  ",
+                          "      |      ", " ~~~~~~~~~~~ "]
+               : d < 30 ? ["  \\ | /  ", " --(@)-- ", "  / | \\  ", " ~~~~~~~ "]
+               : d < 65 ? ["\\|/", "-@-"] : ["*"]
+  },
+  torpedo: {
+    shade: INK.red,
+    sprite: d => d < 30 ? ["  /^\\  ", " <|#|> ", "  ***  "] : d < 70 ? [" ^ ", "<#>"] : ["^"]
+  },
+  red: {     // arrow points to the side you must pass on
+    shade: INK.red,
+    sprite: d => d < 15 ? ["     /\\     ", "    /  \\    ", "   / R  \\>> ", "  /      \\  ",
+                          " /________\\ ", " ~~~~~~~~~~ "]
+               : d < 28 ? ["   /\\   ", "  /R \\>>", " /____\\ ", " ~~~~~~ "]
+               : d < 65 ? [" /\\ ", " R> "] : ["R"]
+  },
+  yellow: {
+    shade: INK.yellow,
+    sprite: d => d < 15 ? ["     /\\     ", "    /  \\    ", " <</  L \\   ", "  /      \\  ",
+                          " /________\\ ", " ~~~~~~~~~~ "]
+               : d < 28 ? ["   /\\   ", "<</ L\\  ", " /____\\ ", " ~~~~~~ "]
+               : d < 65 ? [" /\\ ", " <L "] : ["L"]
+  },
+  rampFlag: { shade: INK.ramp, sprite: d => d < 45 ? ["|>>", "|  ", "|  "] : ["|>", "| "] },
+  palm: {
+    shade: INK.dim,
+    sprite: d => d < 35 ? [" _\\/_ ", "  /\\  ", "  |   ", "  |   ", " _|_  "]
+               : d < 75 ? ["\\|/", " | "] : ["T"]
+  },
+  pine: {
+    shade: INK.dim,
+    sprite: d => d < 35 ? ["   ^   ", "  /^\\  ", " /^^^\\ ", "  |||  "]
+               : d < 75 ? [" ^ ", "/^\\"] : ["^"]
+  },
+  rock: { shade: INK.dim, sprite: d => d < 40 ? ["  __  ", " /  \\_", "/____\\"] : ["/\\"] },
+  bush: { shade: INK.dim, sprite: d => d < 40 ? [" .oOo. ", "(oOOOo)"] : ["oo"] }
+};
+
+const CLOUDS = [   // x is a position around the 360-degree sky
+  { x: 8,   y: 4, art: ["    .--.    ", " .-(    ).  ", "(___.__)__) "] },
+  { x: 118, y: 6, art: ["   _  _     ", " _( )( )_   ", "(________)  "] },
+  { x: 205, y: 3, art: ["    .-~-.   ", "  _(     )_ ", " (_________)"] },
+  { x: 330, y: 5, art: ["    .--.    ", " .-(    ).  ", "(___.__)__) "] }
+];
+const SKY_COLUMNS = scaled(440);     // about one full turn of the camera, in columns
+
+const BIG_LETTERS = {
+  J: ["  ###", "    #", "    #", "#   #", " ### "],
+  E: ["#####", "#    ", "#### ", "#    ", "#####"],
+  T: ["#####", "  #  ", "  #  ", "  #  ", "  #  "],
+  S: [" ####", "#    ", " ### ", "    #", "#### "],
+  K: ["#   #", "#  # ", "###  ", "#  # ", "#   #"],
+  I: ["#####", "  #  ", "  #  ", "  #  ", "#####"],
+  G: [" ####", "#    ", "#  ##", "#   #", " ####"],
+  O: [" ### ", "#   #", "#   #", "#   #", " ### "],
+  "!": ["#", "#", "#", " ", "#"],
+  1: ["  #  ", " ##  ", "  #  ", "  #  ", "#####"],
+  2: ["#### ", "    #", " ### ", "#    ", "#####"],
+  3: ["#### ", "    #", " ### ", "    #", "#### "],
+  " ": ["  ", "  ", "  ", "  ", "  "]
+};
+
+/* ------------------------------------------------------------- 14. RENDERER */
+class Renderer {
+  constructor(screen) {
+    this.s = screen;
+    this.hit = {};                       // scratch object for course lookups
+  }
+
+  /** World point -> fractional screen cell. Returns null if behind the camera. */
+  project(x, y, z, cam) {
+    const dx = x - cam.x, dz = z - cam.z;
+    const sin = Math.sin(cam.yaw), cos = Math.cos(cam.yaw);
+    const d = dx * sin + dz * cos;       // distance forward
+    if (d < 1) return null;
+    const C = CONFIG.camera;
+    const fy = C.focal, fx = fy * (this.s.ch / this.s.cw);
+    return {
+      col: this.s.cols / 2 + (dx * cos - dz * sin) * fx / d,
+      row: C.horizonRow + (cam.y - y) * fy / d,
+      d
+    };
+  }
+
+  draw(world) {
+    this.s.clear();
+    this.sky(world);
+    this.terrain(world);
+    this.entities(world);
+    this.banner(world);
+    this.tidalWaves(world);
+    this.particles(world);
+    const racers = [...world.players.values()]
+      .map(ski => ({ ski, p: this.project(ski.x, ski.y, ski.z, world.camera) }))
+      .filter(r => r.p && r.p.d > 5 && r.p.d < CONFIG.camera.far &&
+                   r.p.col > -15 && r.p.col < this.s.cols + 15)
+      .sort((a, b) => b.p.d - a.p.d);
+    racers.forEach(r => this.shadow(world, r.ski));
+    // Past this distance a scaled sprite gets too small to read.
+    const close = r => r.p.d <= 14;
+    racers.filter(r => !close(r)).forEach(r => this.distantSki(r.ski, r.p));
+    this.s.flush();
+    racers.filter(close).forEach(r => this.ski(world, r.ski));
+  }
+
+  sky({ camera, time }) {
+    const H = CONFIG.camera.horizonRow, s = this.s;
+    const turn = camera.yaw / (Math.PI * 2) * SKY_COLUMNS;
+    for (const cloud of CLOUDS) {
+      const col = Math.floor(mod(scaled(cloud.x) - time * 0.8 - turn + 20, SKY_COLUMNS)) - 20;
+      if (col < s.cols + 12) s.stamp(cloud.art, col, scaled(cloud.y), INK.faint, Infinity);
+    }
+    // Distant hills. Whole numbers of cycles per turn keep the horizon seamless.
+    const w = Math.PI * 2 / SKY_COLUMNS;
+    const ridge = c => {
+      const u = (c + turn) * w;
+      const height = 2.6 * Math.sin(u * 5) + 1.4 * Math.sin(u * 13 + 2) - 0.8;
+      return Math.max(0, Math.round(height * DETAIL));
+    };
+    for (let c = 0; c < s.cols; c++) {
+      const a = ridge(c), b = ridge(c + 1);
+      if (b > a)      s.set(c, H - 1 - a, "/", 2, Infinity);
+      else if (b < a) s.set(c, H - 1 - b, "\\", 2, Infinity);
+      else            s.set(c, H - 1 - a, "_", 2, Infinity);
+    }
+  }
+
+  /**
+   * Column-by-column height-field march, near to far. Each sample only fills rows
+   * above what is already drawn, so crests, banks and ramps hide what is behind.
+   */
+  terrain(world) {
+    const { camera: cam, waves, track, time } = world;
+    const s = this.s, C = CONFIG.camera;
+    const fy = C.focal, fx = fy * (s.ch / s.cw);
+    const sin = Math.sin(cam.yaw), cos = Math.cos(cam.yaw);
+    const ramps = track.ramps.filter(r => Math.hypot(r.x - cam.x, r.z - cam.z) < C.far);
+
+    for (let c = 0; c < s.cols; c++) {
+      let top = s.rows;                       // lowest row not yet filled
+      const slope = (c + 0.5 - s.cols / 2) / fx;
+      for (let d = C.near; d < C.far && top > C.horizonRow; d += Math.max(0.1, d * 0.027)) {
+        const x = cam.x + d * (sin + cos * slope), z = cam.z + d * (cos - sin * slope);
+        const off = track.distanceAt(x, z);
+        const land = off >= track.halfWidth;
+        const ramp = !land && ramps.length ? track.rampAt(x, z, ramps) : null;
+        const wave = land ? 0 : waves.height(x, z, time);
+        let h = wave;
+        if (land) h = track.cfg.bankHeight;
+        else if (ramp) h += ramp.ramp.height * (ramp.along / ramp.ramp.length + 0.5);
+        const row = Math.max(0, Math.floor(C.horizonRow + (cam.y - h) * fy / d));
+        if (row >= top) continue;
+        for (let r = row; r < Math.min(top, s.rows); r++) {
+          const [ch, shade] =
+            land ? this.landGlyph(x, z, off - track.halfWidth, d, r - row) :
+            ramp ? this.rampGlyph(ramp, r - row) :
+                   this.waterGlyph(track, x, z, wave, d, r - row);
+          s.set(c, r, ch, shade, d);
+        }
+        top = row;
+      }
+    }
+  }
+
+  /** Shoreline barrier, then sand, then grass. */
+  landGlyph(x, z, inland, d, sub) {
+    const n = hash2(Math.floor(x * 2 * DETAIL), Math.floor(z * 2 * DETAIL) * 7 + sub);
+    const far = d > 70 ? 1 : 0;
+    if (inland < 0.9 + d * 0.012)                       // the barrier itself
+      return sub === 0 ? [n < 0.55 ? "#" : "%", far] : ["|", 1 + far];
+    if (sub > 0) return [n < 0.5 ? ":" : " ", 2];
+    if (inland < 3.5) return [n < 0.3 ? ":" : n < 0.5 ? "." : " ", 2 + far];
+    return [n < 0.07 ? '"' : n < 0.13 ? "," : n < 0.15 ? ";" : " ", 2 + far];
+  }
+
+  rampGlyph({ ramp, along, across }, sub) {
+    if (Math.abs(across) > ramp.width * 0.38) return [sub ? "|" : "#", INK.ramp];
+    if (sub) return ["/", INK.rampDim];
+    if (Math.abs(across) < 0.7) return ["^", INK.bright];
+    return [Math.floor((along / ramp.length + 0.5) * 6) % 2 ? "=" : "-", INK.ramp];
+  }
+
+  /** Pick a character for one patch of water. Pattern is anchored to the world. */
+  waterGlyph(track, x, z, h, d, sub) {
+    const n = hash2(Math.floor(x * 2.2 * DETAIL), Math.floor(z * 1.9 * DETAIL) * 7 + sub);
+    // Checkered start/finish line.
+    if (Math.abs(x - track.px[0]) < track.halfWidth + 2 &&
+        Math.abs(z - track.pz[0]) < track.halfWidth + 2) {
+      const hit = track.locate(x, z, this.hit), past = track.delta(hit.s, 0);
+      if (Math.abs(past) < 1)
+        return [(Math.floor(hit.lateral * 0.9) + (past > 0 ? 1 : 0)) & 1 ? "#" : " ", 0];
+    }
+
+    const level = clamp((h + 0.75) / 1.65, 0, 1);              // 0 trough .. 1 crest
+    let ch = " ", shade = 2;
+    if      (level > 0.80) { ch = n < 0.6 ? "^" : "~"; shade = 0; }
+    else if (level > 0.64) { ch = n < 0.7 ? "~" : "-"; shade = 1; }
+    else if (level > 0.46) { ch = n < 0.3 ? "~" : n < 0.42 ? "-" : " "; }
+    else if (level > 0.25) { ch = n < 0.13 ? "-" : " "; }
+    else                   { ch = n < 0.08 ? "." : " "; shade = 3; }
+
+    if (d > 55) shade = Math.min(3, shade + 1);                // atmospheric fade
+    if (d > 90) ch = level > 0.64 && n < 0.5 ? "-" : n < 0.04 ? "." : " ";
+    return [ch, shade];
+  }
+
+  entities(world) {
+    const { camera: cam, track, waves, time } = world;
+    const next = world.race.buoyTarget(world.local.nextBuoy);
+    const visible = [];
+    const add = (e, base, minDist = 5) => {
+      const p = this.project(e.x, base ?? waves.height(e.x, e.z, time), e.z, cam);
+      if (p && p.d > minDist && p.d < 130 && p.col > -10 && p.col < this.s.cols + 10)
+        visible.push({ e, p });
+    };
+    for (const e of track.scenery) add(e, track.cfg.bankHeight, 9);
+    for (const b of track.buoys) add({ type: b.color, x: b.x, z: b.z, buoy: b });
+    for (const r of track.ramps) {
+      for (const side of [-1, 1]) {
+        const reach = side * (r.width / 2 + 0.4), tip = r.length / 2;
+        add({ type: "rampFlag", x: r.x + r.dx * tip + r.dz * reach,
+                                z: r.z + r.dz * tip - r.dx * reach });
+      }
+    }
+    world.items.boxes.forEach((box, i) => {
+      if (box.timer > 0) return;                      // waiting to respawn
+      const hover = 0.7 + 0.2 * Math.sin(time * 3 + i);
+      add({ type: "box", x: box.x, z: box.z }, waves.height(box.x, box.z, time) + hover);
+    });
+    for (const m of world.items.mines) add({ type: "mine", x: m.x, z: m.z });
+    for (const t of world.items.torpedoes) add({ type: "torpedo", x: t.x, z: t.z });
+
+    visible.sort((a, b) => b.p.d - a.p.d).forEach(({ e, p }) => {
+      const type = ENTITY_TYPES[e.type];
+      if (!type) return;
+      const art = type.sprite(p.d / DETAIL);
+      const col = Math.round(p.col), row = Math.floor(p.row);
+      this.s.stamp(art, col, row, type.shade, p.d);
+      // Bobbing pointer over the buoy you are heading for.
+      if (next && e.buoy === next.buoy && p.d < 90)
+        this.s.stamp(["vv"], col, row - art.length - (Math.floor(time * 4) & 1), type.shade, p.d);
+    });
+  }
+
+  /** Overhead START / FINISH banner on two posts. */
+  banner({ camera: cam, track }) {
+    const reach = track.halfWidth + 0.5, height = 6;
+    const ends = [-reach, reach].map(lat => {
+      const p = track.place(0, lat);
+      return { top: this.project(p.x, height, p.z, cam), foot: this.project(p.x, 0.7, p.z, cam) };
+    });
+    if (ends.some(e => !e.top || !e.foot || e.top.d < 8 || e.top.d > 130)) return;
+    ends.sort((a, b) => a.top.col - b.top.col);
+    const [a, b] = ends;
+    for (const e of ends) {
+      for (let r = Math.round(e.top.row); r <= Math.floor(e.foot.row); r++)
+        this.s.plot(Math.round(e.top.col), r, "|", 0, e.top.d);
+    }
+    const from = Math.round(a.top.col), to = Math.round(b.top.col), width = to - from;
+    if (width < 4) return;
+    const label = " START / FINISH ";
+    const start = (width - label.length) >> 1;
+    for (let i = 0; i <= width; i++) {
+      const t = i / width;
+      const row = Math.round(lerp(a.top.row, b.top.row, t)), d = lerp(a.top.d, b.top.d, t);
+      const inLabel = start > 0 && i >= start && i < start + label.length;
+      this.s.plot(from + i, row, inLabel ? label[i - start] : "=", 0, d);
+    }
+  }
+
+  /** Walls of water: sampled across the course, then filled column by column. */
+  tidalWaves({ items, track, camera: cam, waves, time }) {
+    const W = CONFIG.items.wave, samples = 40;
+    for (const wave of items.waves) {
+      // Rises quickly, then sinks away at the end of its life.
+      const size = W.height * clamp(Math.min(wave.age * 5, (W.life - wave.age) * 2), 0, 1);
+      let prev = null;
+      for (let i = 0; i <= samples; i++) {
+        const p = track.place(wave.s, lerp(-1, 1, i / samples) * track.halfWidth);
+        const water = waves.height(p.x, p.z, time);
+        const ripple = 1 + 0.18 * Math.sin(i * 0.9 - time * 14);
+        const top = this.project(p.x, water + size * ripple, p.z, cam);
+        const foot = this.project(p.x, water, p.z, cam);
+        const next = top && foot && top.d > 4 ? { top, foot } : null;
+        if (prev && next) this.waveSlice(prev, next, i, time);
+        prev = next;
+      }
+    }
+  }
+
+  waveSlice(a, b, index, time) {
+    if (a.top.col > b.top.col) [a, b] = [b, a];
+    const from = Math.max(0, Math.round(a.top.col)), to = Math.min(this.s.cols - 1, Math.round(b.top.col));
+    for (let c = from; c <= to; c++) {
+      const t = clamp((c - a.top.col) / Math.max(b.top.col - a.top.col, 1e-3), 0, 1);
+      const top = Math.round(lerp(a.top.row, b.top.row, t));
+      const foot = Math.floor(lerp(a.foot.row, b.foot.row, t));
+      const d = lerp(a.top.d, b.top.d, t);
+      for (let r = Math.max(0, top); r <= Math.min(foot, this.s.rows - 1); r++) {
+        const n = hash2(c + Math.floor(time * 18), r * 7 + index);
+        const depth = (r - top) / Math.max(foot - top, 1);
+        const ch = r === top ? (n < 0.5 ? "@" : "O")
+                 : depth < 0.35 ? (n < 0.5 ? "(" : "&")
+                 : depth < 0.75 ? (n < 0.6 ? "/" : "~") : (n < 0.7 ? "=" : "~");
+        const shade = r === top ? INK.bright : depth < 0.5 ? INK.wave : INK.waveDim;
+        this.s.plot(c, r, ch, shade, d);
+      }
+    }
+  }
+
+  particles(world) {
+    const { camera: cam, waves, time } = world;
+    for (const q of world.effects.list) {
+      const y = q.spray ? q.y : waves.height(q.x, q.z, time) + 0.05;
+      const p = this.project(q.x, y, q.z, cam);
+      if (!p || p.d < 4) continue;
+      const young = q.age / q.life < 0.5;
+      const ch = q.spray ? (young ? "*" : "'") : (young ? "=" : "-");
+      this.s.plot(Math.round(p.col), Math.floor(p.row), ch, young ? 1 : 2, p.d);
+    }
+  }
+
+  /** ASCII shadow on the water below an airborne ski. */
+  shadow({ camera: cam }, ski) {
+    if (!ski.airborne || ski.altitude < 0.1) return;
+    const p = this.project(ski.x, ski.y - ski.altitude, ski.z, cam);
+    if (!p) return;
+    const shrink = 1 - Math.min(ski.altitude * 0.1, 0.45);
+    const w = Math.max(3, Math.round(21 * shrink * CONFIG.camera.back / p.d));
+    const col = Math.round(p.col), row = Math.floor(p.row);
+    [[-1, w - 4], [0, w], [1, w - 4]].forEach(([dy, len]) => {
+      for (let i = 0; i < len; i++) {
+        const edge = i < 2 || i >= len - 2;
+        this.s.plot(col - (len >> 1) + i, row + dy, edge ? ":" : "%",
+                    edge ? INK.faint : INK.dim, p.d);
+      }
+    });
+  }
+
+  /** Far-off rivals are drawn on the character grid so scenery can hide them. */
+  distantSki(ski, p) {
+    const col = Math.round(p.col), row = Math.floor(p.row - ski.altitude);
+    const d = p.d / DETAIL;
+    const numbered = art => art.map(l => l.replace("O", "@").replace("=", ski.digit));
+    const art = ski.spinTimer > 0 ? [" * * ", "  @  ", " -#- "]
+              : p.d < 23 ? numbered(SKI_COMPACT)
+              : d < 30 ? numbered(SKI_MID)
+              : d < 60 ? [` ${ski.digit} `, " @ ", "/#\\"] : [ski.digit, "A"];
+    this.s.stamp(art, col, row, skiShade(ski), p.d);
+    if (d < 45) this.s.stamp([ski.name], col, row - art.length, skiShade(ski), p.d);
+  }
+
+  /** Nearby skis are drawn after the grid so they can scale and roll smoothly. */
+  ski({ camera: cam, local, time }, ski) {
+    const lift = Math.min(ski.altitude * CONFIG.crest.visualLift, 0.9);
+    const p = this.project(ski.x, ski.y + lift, ski.z, cam);
+    if (!p) return;
+    const { ctx, cw, ch, font } = this.s;
+    const lean = ski.turnVel + angleDiff(ski.heading, cam.yaw) * 1.5;
+    const spinning = ski.spinTimer > 0;
+    const base = spinning ? SKI_SPIN[Math.floor(ski.spinTimer * 14) % SKI_SPIN.length]
+               : lean < -0.5 ? SKI_ART.left : lean > 0.5 ? SKI_ART.right : SKI_ART.straight;
+    // Rivals get an "@" helmet and their race number on the hull.
+    const art = ski === local ? base
+      : base.map(l => l.replace("O", "@").replace("[=]", `[${ski.digit}]`));
+    const color = CONFIG.colors.shades[skiShade(ski)];
+    const airScale = 1 + Math.min(ski.altitude * 0.3, 0.45) + (ski.airborne ? 0.12 : 0);
+    const scale = Math.min(CONFIG.camera.back / p.d, 1.35) * airScale;
+
+    ctx.save();
+    // A rival between you and the camera turns see-through.
+    if (ski !== local && p.d < CONFIG.camera.back - 2) ctx.globalAlpha = 0.45;
+    // Blink while shielded after a spin-out.
+    else if (!spinning && ski.shieldTimer > 0 && Math.floor(time * 10) % 2) ctx.globalAlpha = 0.35;
+    ctx.translate(p.col * cw, (p.row + 1) * ch);
+    // Name and status stay at full character size so they remain readable.
+    const label = spinning ? "* SPIN! *" : ski.turboTimer > 0 ? ">> TURBO >>"
+                : ski !== local ? ski.name : "";
+    if (label) {
+      ctx.font = font;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillStyle = spinning ? CONFIG.colors.shades[INK.red] : color;
+      ctx.fillText(label, 0, -(art.length * scale + 0.7) * ch);
+    }
+    ctx.scale(scale, scale);
+    ctx.font = font;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.rotate(clamp(ski.turnVel * 0.08, -0.16, 0.16));
+    // Pass 1: background-coloured backing so water never shows through the hull.
+    ctx.fillStyle = CONFIG.colors.bg;
+    art.forEach((line, j) => {
+      const first = line.search(/\S/), last = line.trimEnd().length;
+      ctx.fillRect((first - line.length / 2) * cw, (j - art.length) * ch,
+                   (last - first) * cw, ch + 1);
+    });
+    // Pass 2: the characters.
+    ctx.fillStyle = color;
+    art.forEach((line, j) => {
+      for (let i = 0; i < line.length; i++) {
+        if (line[i] !== " ")
+          ctx.fillText(line[i], (i - line.length / 2 + 0.5) * cw, (j - art.length + 0.5) * ch);
+      }
+    });
+    ctx.restore();
+  }
+}
+
+/* ------------------------------------------------------------------ 15. HUD */
+class Hud {
+  constructor(screen, world, records) {
+    this.s = screen;
+    this.records = records;
+    this.map = this.buildMap(world.track, scaled(24), scaled(11));
+    this.reset();
+    const on = (name, fn) => world.events.on(name, fn);
+    const mine = (name, fn) => on(name, d => { if (d.ski === world.local) fn(d); });
+    // flash(message, priority, shade): higher priority is not overwritten by lower.
+    on("go", () => { this.goTimer = 0.9; });
+    mine("boost",     () => this.flash(">> CREST BOOST >>", 0));
+    mine("launch",    () => this.flash("^^ AIR TIME ^^", 0));
+    mine("bump",      () => this.flash("** BUMP! **", 1));
+    mine("rampLaunch",() => this.flash("^^^ RAMP JUMP ^^^", 2));
+    mine("rampBoost", () => this.flash(">>> LANDING BOOST >>>", 2));
+    mine("buoy",      d => d.ok
+      ? this.flash(d.ski.power === CONFIG.power.levels ? "MAX POWER!" : `BUOY CLEAR  +1 POWER`, 3)
+      : this.flash("MISSED BUOY - POWER LOST", 3, 4));
+    mine("itemGet",   () => this.flash("ITEM BOX!", 1));
+    mine("itemUse",   d => this.flash(`${ITEM_TYPES[d.type].name} AWAY!`, 2));
+    mine("spin",      d => this.flash(
+      `SPUN OUT BY ${d.cause === "mine" ? "A SEA MINE" : "A TORPEDO"} - POWER LOST`, 4, 4));
+    mine("washed",    () => this.flash("WASHED OUT BY A TIDAL WAVE!", 4, 4));
+    // Tell you when your own item lands.
+    const landed = verb => d => {
+      if (d.by === world.local && d.ski !== world.local) this.flash(`YOU ${verb} ${d.ski.name}!`, 3);
+    };
+    on("spin", landed("SPUN OUT"));
+    on("washed", landed("SWAMPED"));
+    mine("lap",       d => {
+      if (d.ski.lapsDone < world.race.laps) {
+        const last = d.ski.lapsDone === world.race.laps - 1;
+        this.flash(`${last ? "FINAL LAP" : "LAP " + (d.ski.lapsDone + 1)}  -  ${formatTime(d.lapTime)}`, 4);
+      }
+    });
+  }
+  reset() { this.message = ""; this.timer = 0; this.priority = 0; this.shade = 0; this.goTimer = 0; }
+  flash(message, priority, shade = 0) {
+    if (this.timer > 0.15 && priority < this.priority) return;
+    Object.assign(this, { message, priority, shade, timer: priority >= 3 ? 1.5 : 1.0 });
+  }
+  update(dt) {
+    this.timer = Math.max(0, this.timer - dt);
+    this.goTimer = Math.max(0, this.goTimer - dt);
+  }
+
+  /** Pre-compute the minimap outline from the centreline. */
+  buildMap(track, w, h) {
+    const minX = Math.min(...track.px), maxX = Math.max(...track.px);
+    const minZ = Math.min(...track.pz), maxZ = Math.max(...track.pz);
+    const A = CONFIG.screen.cellAspect;
+    const scale = Math.min((w - 1) / (maxX - minX), (h - 1) * A / (maxZ - minZ));
+    const padX = (w - 1 - (maxX - minX) * scale) / 2;
+    const cell = (x, z) => [Math.round(padX + (x - minX) * scale), Math.round((maxZ - z) * scale / A)];
+    const rows = Array.from({ length: h }, () => Array(w).fill(" "));
+    for (let i = 0; i < track.count; i += 2) {
+      const [c, r] = cell(track.px[i], track.pz[i]);
+      rows[r][c] = ".";
+    }
+    const [c, r] = cell(track.px[0], track.pz[0]);
+    rows[r][c] = "=";
+    return { w, h, cell, rows: rows.map(row => row.join("")) };
+  }
+
+  minimap(world) {
+    const { map, s } = this, left = s.cols - map.w - 2, top = 1;
+    map.rows.forEach((row, i) => s.text(` ${row} `, left - 1, top + i, INK.dim));
+    const mark = (thing, ch, shade) => {
+      const [c, r] = map.cell(thing.x, thing.z);
+      s.text(ch, left + c, top + r, shade);
+    };
+    for (const mine of world.items.mines) mark(mine, "*", INK.mine);
+    for (const shot of world.items.torpedoes) mark(shot, "!", INK.red);
+    for (const wave of world.items.waves)
+      for (const side of [-12, 0, 12]) mark(world.track.place(wave.s, side), "~", INK.wave);
+    // Draw you last so your marker is never covered.
+    const racers = [...world.players.values()].sort((a, b) => (a === world.local) - (b === world.local));
+    for (const ski of racers) {
+      const [c, r] = map.cell(ski.x, ski.z);
+      const me = ski === world.local;
+      s.text(me ? "@" : ski.digit, left + c, top + r, skiShade(ski));
+    }
+  }
+
+  /** Top-left slot showing the held item. */
+  itemSlot(world) {
+    const s = this.s, me = world.local;
+    const rolling = me.item && me.itemRoll > 0;
+    const types = Object.keys(ITEM_TYPES);
+    const shown = rolling ? types[Math.floor(world.time * 12) % types.length] : me.item;
+    const icon = shown ? ITEM_ICONS[shown] : ["", "", ""];
+    // The frame takes the item-box colour while the slot rolls, then the item's.
+    const tint = rolling ? INK.box : me.item ? ITEM_TYPES[me.item].shade : INK.dim;
+    s.text("+-- ITEM --+", 2, 1, tint);
+    icon.forEach((line, i) => s.text(`|${line.padEnd(10)}|`, 2, 2 + i, tint));
+    s.text("+----------+", 2, 5, tint);
+    const name = rolling ? "? ? ?" : me.item ? ITEM_TYPES[me.item].name : "EMPTY";
+    const pad = text => text.padStart((12 + text.length) >> 1).padEnd(12);
+    s.text(pad(name), 2, 6, tint);
+    if (me.item && !rolling) s.text(pad("[SPACE]"), 2, 7, 1);
+  }
+
+  /** Blinking alert for anything about to hit you. */
+  warning(world) {
+    const me = world.local, { torpedoes, waves } = world.items;
+    if (me.finished) return;
+    let text = "";
+    if (waves.some(w => {
+      const gap = world.track.delta(me.s, w.s);
+      return w.owner !== me && !w.hit.has(me) && gap > 0 && gap < 130;
+    })) text = "!! TIDAL WAVE BEHIND YOU !!";
+    if (torpedoes.some(t => t.target === me)) text = "!! TORPEDO LOCKED ON !!";
+    if (text && Math.floor(world.time * 6) % 2 === 0)
+      this.s.center(` ${text} `, scaled(8), INK.red);
+  }
+
+  draw(world, state, mode) {
+    if (state !== "running" && state !== "paused") return;   // the lobby covers the rest
+    const s = this.s, me = world.local, race = world.race;
+
+    this.itemSlot(world);
+    const maxShown = CONFIG.ski.maxSpeed + CONFIG.power.levels * CONFIG.power.speedStep +
+                     CONFIG.items.turbo.bonus;
+    const filled = Math.round(clamp(me.speed / maxShown, 0, 1) * 12);
+    s.text(`SPD [${"|".repeat(filled)}${".".repeat(12 - filled)}] ${String(Math.round(me.speed * 2.2)).padStart(3)} MPH `, 16, 1);
+    const cells = Array.from({ length: CONFIG.power.levels }, (_, i) => i < me.power ? "##" : "..");
+    s.text(`PWR [${cells.join("|")}] ${me.power}/${CONFIG.power.levels} `, 16, 2, me.power ? 0 : 1);
+    const bad = me.spinTimer > 0 || me.slowTimer > 0 || me.wrongWayTime > 0.6 || me.scraping;
+    const status = me.spinTimer > 0 ? "SPUN OUT!" : me.wrongWayTime > 0.6 ? "<< WRONG WAY >>" :
+                   me.scraping ? "SCRAPING SHORE" : me.slowTimer > 0 ? "SWAMPED - SLOW" :
+                   me.turboTimer > 0 ? `HYDRO-TURBO ${me.turboTimer.toFixed(1)}s` :
+                   me.airborne ? "AIR" : me.boostTimer > 0 ? "BOOST >>>" :
+                   me.drift > 3.5 ? "DRIFT ~~~" : "";
+    if (status && !me.finished) s.text(status + " ", 16, 3, bad ? 4 : 0);
+
+    const lap = Math.min(me.lapsDone + 1, race.laps);
+    const clock = me.finished ? me.finishTime : race.clock;
+    const position = race.phase === "racing" ? ordinal(race.standings().indexOf(me) + 1) : "---";
+    this.readout(` LAP ${lap}/${race.laps}    TIME ${formatTime(clock)}    ${position} `, 1, 0);
+    const lapClock = me.finished ? null : race.clock - me.lapStart;
+    const bestLap = me.lapTimes.length ? Math.min(...me.lapTimes) : null;
+    this.readout(` THIS LAP ${formatTime(lapClock)}    BEST ${formatTime(bestLap)} `, 2);
+    this.nextBuoy(world);
+    this.minimap(world);
+
+    if (state === "paused")
+      this.panel(scaled(14), ["PAUSED", "", "P RESUME   R RESTART   ESC MENU"], 40);
+    else if (race.phase === "countdown") this.big(String(Math.ceil(race.countdown)), scaled(15));
+    else if (me.finished) {
+      this.results(world, mode);
+      if (this.timer > 0) s.center(` ${this.message} `, scaled(8), this.shade);
+    } else {
+      if (this.goTimer > 0) this.big("GO!", scaled(15));
+      if (this.timer > 0) s.center(` ${this.message} `, scaled(6), this.shade);
+      this.warning(world);
+    }
+  }
+
+  /** Race information, centred in the space between the gauges and the minimap. */
+  readout(text, row, shade = 1) {
+    const middle = Math.max(this.s.cols >> 1, 68);   // never over the gauges
+    this.s.text(text, middle - (text.length >> 1), row, shade);
+  }
+
+  /** Which buoy is coming, which side to take, and how far away it is. */
+  nextBuoy(world) {
+    const me = world.local, next = world.race.buoyTarget(me.nextBuoy);
+    if (!next || me.finished) return;
+    const red = next.buoy.color === "red";
+    const gap = Math.max(0, Math.round(next.progress - me.progress));
+    const text = red ? ` RED BUOY: PASS RIGHT >>  ${gap}m ` : ` << PASS LEFT: YELLOW BUOY  ${gap}m `;
+    this.readout(text, 3, red ? 4 : 5);
+  }
+
+  /** Block lettering on a clear plate, so it stays readable over busy water. */
+  big(word, row) {
+    const lines = [0, 1, 2, 3, 4].map(r => [...word].map(ch => BIG_LETTERS[ch][r]).join(" "));
+    const blank = " ".repeat(lines[0].length + 8);
+    this.s.center(blank, row - 1);
+    lines.forEach((line, r) => this.s.center(`    ${line}    `, row + r, 0));
+    this.s.center(blank, row + 5);
+  }
+
+  results(world, mode) {
+    const race = world.race, me = world.local, table = race.standings();
+    const lines = [`FINISHED ${ordinal(table.indexOf(me) + 1)}!`, ""];
+    table.forEach((ski, i) => {
+      const time = ski.finished ? formatTime(ski.finishTime) : `LAP ${ski.lapsDone + 1}...`;
+      const mark = ski === me ? ">" : " ";
+      lines.push([`${mark} ${i + 1}.  ${ski.name.padEnd(4)}  ${time.padEnd(9)}  `, skiShade(ski)]);
+    });
+    lines.push("", `YOUR BEST LAP   ${formatTime(Math.min(...me.lapTimes))}`,
+      `RECORD RACE     ${formatTime(this.records.race)}`,
+      `RECORD LAP      ${formatTime(this.records.lap)}`, "",
+      mode === "host" ? "PRESS R FOR THE LOBBY" :
+      mode === "client" ? "WAITING FOR THE HOST..." : "PRESS R TO RACE AGAIN");
+    this.panel(scaled(12), lines, 40);
+  }
+
+  /** Centred, bordered text box. A line is a string or [string, shade]. */
+  panel(row, lines, width = 46) {
+    const border = "+" + "-".repeat(width - 2) + "+";
+    this.s.center(border, row, 2);
+    lines.forEach((entry, i) => {
+      const [line, shade] = Array.isArray(entry) ? entry : [entry, i === 0 ? 0 : 1];
+      const left = (width - 2 - line.length) >> 1;
+      this.s.center("|" + " ".repeat(width - 2) + "|", row + 1 + i, 2);
+      this.s.text(line, ((this.s.cols - width) >> 1) + 1 + left, row + 1 + i, shade);
+    });
+    this.s.center(border, row + 1 + lines.length, 2);
+  }
+}
+
+/* ----------------------------------------------------------------- 16. AUDIO */
+/* Every sound is built from oscillators and generated noise, so there are no
+   audio files. It only listens: world events trigger effects, and update() runs
+   the engine and item roulette from the local racer's state. Works the same in
+   solo play, on a host and on a guest. */
+const CHIME_STEPS = [0, 2, 4, 5, 7, 9, 11, 12, 14, 16, 17, 19, 21, 23, 24];  // semitones
+
+class Sound {
+  constructor(game, button) {
+    this.game = game;
+    this.button = button;
+    this.ctx = null;                 // created on the first click or key press
+    this.streak = 0;                 // buoys passed in a row
+    this.rolling = false;            // item roulette in progress
+    this.rollStep = -1;
+    this.nextEngine = 0;
+    try { this.muted = localStorage.getItem("asciiJetSkiMuted") === "1"; }
+    catch { this.muted = false; }
+    this.Context = window.AudioContext || window.webkitAudioContext;
+    if (!this.Context) { button.hidden = true; return; }
+
+    // Browsers only allow sound after the player has interacted with the page.
+    for (const type of ["pointerdown", "keydown"])
+      addEventListener(type, () => this.unlock(), true);
+    addEventListener("keydown", e => {
+      if (e.code !== "KeyM" || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (!(e.target instanceof HTMLInputElement)) this.toggle();   // typing a name
+    });
+    // A hidden tab keeps racing online, but quietly.
+    document.addEventListener("visibilitychange", () => {
+      if (this.ctx) this.ctx[document.hidden ? "suspend" : "resume"]().catch(() => {});
+    });
+    // Never take keyboard focus, or Space would press the button mid-race.
+    button.addEventListener("mousedown", e => e.preventDefault());
+    button.addEventListener("click", () => {
+      this.toggle();
+      if (game.state === "running" || game.state === "paused") button.blur();
+    });
+    this.label();
+    this.listen(game.world);
+  }
+
+  /* ---- setup */
+  unlock() {
+    if (!this.ctx) {
+      try { this.build(new this.Context()); }
+      catch (err) { console.warn("audio unavailable", err); return; }
+    }
+    if (this.ctx.state === "suspended" && !document.hidden) this.ctx.resume().catch(() => {});
+  }
+
+  /** Create the permanent part of the audio graph. */
+  build(ctx) {
+    this.ctx = ctx;
+    this.master = ctx.createGain();
+    this.master.gain.value = this.muted ? 0 : 1;
+    const limiter = ctx.createDynamicsCompressor();     // stops pile-ups clipping
+    limiter.threshold.value = -8;                       // only acts on loud peaks
+    limiter.knee.value = 6;
+    limiter.attack.value = 0.003;
+    limiter.release.value = 0.15;
+    this.master.connect(limiter).connect(ctx.destination);
+    // One second of white noise, and a crunchier "8-bit" version of it.
+    const noise = hold => {
+      const buffer = ctx.createBuffer(1, ctx.sampleRate, ctx.sampleRate);
+      const data = buffer.getChannelData(0);
+      for (let i = 0, v = 0; i < data.length; i++) {
+        if (i % hold === 0) v = Math.random() * 2 - 1;
+        data[i] = v;
+      }
+      return buffer;
+    };
+    this.white = noise(1);
+    this.crunch = noise(12);
+    this.buildEngine();
+  }
+
+  /** Two buzzy oscillators, muffled, with a wobble that gives the "putt-putt". */
+  buildEngine() {
+    const ctx = this.ctx;
+    const osc = (type, frequency) => {
+      const o = ctx.createOscillator();
+      o.type = type;
+      o.frequency.value = frequency;
+      o.start();
+      return o;
+    };
+    const filter = ctx.createBiquadFilter();
+    filter.type = "lowpass";
+    filter.frequency.value = 400;
+    const wobble = ctx.createGain(), level = ctx.createGain(), depth = ctx.createGain();
+    const high = osc("square", 55), low = osc("sawtooth", 27.5), lfo = osc("square", 9);
+    wobble.gain.value = 0.75;
+    depth.gain.value = 0.25;
+    level.gain.value = 0;
+    high.connect(filter);
+    low.connect(filter);
+    lfo.connect(depth).connect(wobble.gain);
+    filter.connect(wobble).connect(level).connect(this.master);
+    this.engine = { high, low, lfo, filter, level };
+  }
+
+  toggle() {
+    this.muted = !this.muted;
+    try { localStorage.setItem("asciiJetSkiMuted", this.muted ? "1" : "0"); }
+    catch { /* storage blocked */ }
+    this.master?.gain.setTargetAtTime(this.muted ? 0 : 1, this.ctx.currentTime, 0.015);
+    this.label();
+  }
+  label() {
+    this.button.textContent = this.muted ? "[UNMUTE]" : "[MUTE]";
+    this.button.setAttribute("aria-pressed", String(this.muted));
+  }
+
+  /** True when new effects should be heard. */
+  get audible() {
+    return Boolean(this.ctx) && this.ctx.state === "running" && !this.muted &&
+           this.game.state === "running" && !document.hidden;
+  }
+
+  /* ---- building blocks */
+  /** One beep. `to` slides the pitch; `at` delays the start (seconds). */
+  tone(freq, length, { type = "square", gain = 0.12, at = 0, to = null } = {}) {
+    const ctx = this.ctx, t = ctx.currentTime + at;
+    const o = ctx.createOscillator(), g = ctx.createGain();
+    o.type = type;
+    o.frequency.setValueAtTime(freq, t);
+    if (to) o.frequency.exponentialRampToValueAtTime(to, t + length);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.linearRampToValueAtTime(gain, t + 0.004);
+    g.gain.setValueAtTime(gain, t + length * 0.7);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + length);
+    o.connect(g).connect(this.master);
+    o.start(t);
+    o.stop(t + length + 0.02);
+  }
+  /** A burst of filtered noise whose filter sweeps from `from` to `to` Hz. */
+  noise(length, { gain = 0.2, filter = "bandpass", from = 1500, to = from, q = 0.8,
+                  at = 0, crunch = false } = {}) {
+    const ctx = this.ctx, t = ctx.currentTime + at;
+    const src = ctx.createBufferSource(), f = ctx.createBiquadFilter(), g = ctx.createGain();
+    src.buffer = crunch ? this.crunch : this.white;
+    src.loop = true;
+    f.type = filter;
+    f.Q.value = q;
+    f.frequency.setValueAtTime(from, t);
+    f.frequency.exponentialRampToValueAtTime(to, t + length);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.linearRampToValueAtTime(gain, t + 0.012);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + length);
+    src.connect(f).connect(g).connect(this.master);
+    src.start(t, Math.random() * 0.9);
+    src.stop(t + length + 0.02);
+  }
+
+  /* ---- the effects. v is loudness, 0 to 1. */
+  /** Two quick notes that climb the scale with every buoy in a row. */
+  chime(streak) {
+    const step = CHIME_STEPS[clamp(streak, 1, CHIME_STEPS.length) - 1];
+    const note = 523.25 * Math.pow(2, step / 12);
+    this.tone(note, 0.07);
+    this.tone(note * 1.5, 0.14, { at: 0.07 });
+  }
+  miss() {
+    this.tone(196, 0.12, { gain: 0.14 });
+    this.tone(131, 0.22, { gain: 0.14, at: 0.12 });
+  }
+  rouletteTick(index) {
+    this.tone([660, 784, 880, 1047][index % 4], 0.045, { gain: 0.11 });
+  }
+  rouletteStop() {
+    this.tone(988, 0.07);
+    this.tone(1319, 0.2, { at: 0.07 });
+  }
+  boxPop() { this.noise(0.12, { gain: 0.35, filter: "highpass", from: 2500, to: 900 }); }
+  torpedo(v = 1) {
+    this.noise(0.55, { gain: 0.55 * v, from: 400, to: 3500, q: 1.5 });
+    this.tone(180, 0.45, { type: "sawtooth", gain: 0.1 * v, to: 900 });
+    this.tone(1200, 0.05, { gain: 0.1 * v });
+  }
+  crash(v = 1) {
+    this.noise(0.7, { gain: 0.5 * v, filter: "lowpass", from: 4000, to: 150, crunch: true });
+    [440, 330, 247, 185, 139, 104].forEach((f, i) =>
+      this.tone(f, 0.1, { gain: 0.13 * v, at: 0.05 + i * 0.1 }));
+  }
+  /** size: roughly 0.5 (small slap) to 1.6 (swamped by a tidal wave). */
+  splash(size = 1, v = 1) {
+    const length = 0.18 + 0.25 * size;
+    this.noise(length, { gain: 0.3 * size * v, from: 2200, to: 450 });
+    this.noise(length * 0.6, { gain: 0.08 * size * v, filter: "highpass", from: 3500,
+                               to: 1800, at: 0.04 });
+  }
+
+  /* ---- hooking up to the game */
+  /** Your own sounds are full volume; others fade out with distance. */
+  loudness(ski, by = null) {
+    const me = this.game.world.local;
+    if (ski === me) return 1;
+    const near = Math.pow(clamp(1 - Math.hypot(ski.x - me.x, ski.z - me.z) / 70, 0, 1), 2);
+    return Math.max(near * 0.6, by === me ? 0.45 : 0);    // always hear your own hits
+  }
+
+  listen(world) {
+    const on = (name, fn) => world.events.on(name, fn);
+    const heard = (name, fn) => on(name, d => { if (this.audible) fn(d); });
+    const near = (name, fn) => heard(name, d => {
+      const v = this.loudness(d.ski, d.by);
+      if (v > 0.02) fn(v, d);
+    });
+    on("go", () => { this.streak = 0; this.rolling = false; });
+    on("buoy", d => {                       // counted even while muted
+      if (d.ski !== world.local) return;
+      this.streak = d.ok ? this.streak + 1 : 0;
+      if (this.audible) d.ok ? this.chime(this.streak) : this.miss();
+    });
+    on("spin", d => { if (d.ski === world.local) this.streak = 0; });
+    heard("boxBreak", d => { if (d.ski === world.local) this.boxPop(); });
+    near("itemUse",    (v, d) => { if (d.type === "torpedo") this.torpedo(v); });
+    near("spin",       v => this.crash(v));
+    near("launch",     v => this.splash(0.5, v));
+    near("rampLaunch", v => this.splash(0.9, v));
+    near("land",       (v, d) => this.splash(clamp(d.impact / 7, 0.4, 1.2), v));
+    near("washed",     v => this.splash(1.6, v));
+  }
+
+  /** Call once per frame. */
+  update() {
+    if (!this.ctx) return;
+    const { world, input } = this.game, me = world.local, E = this.engine;
+    const now = this.ctx.currentTime, live = this.audible;
+
+    // Engine: pitch follows speed, revs in mid-air, sputters while spinning.
+    if (now >= this.nextEngine) {
+      this.nextEngine = now + 0.033;
+      let pitch = 52 + me.speed * 2.5;
+      if (me.airborne) pitch *= 1.4;
+      if (me.turboTimer > 0) pitch *= 1.25;
+      if (me.spinTimer > 0) pitch = 38 + Math.random() * 30;
+      const throttle = input.held("up") && !me.finished ? 1 : 0;
+      const level = live ? (0.022 + 0.016 * throttle) * (me.finished ? 0.5 : 1) : 0;
+      const glide = (param, value) => param.setTargetAtTime(value, now, 0.05);
+      glide(E.high.frequency, pitch);
+      glide(E.low.frequency, pitch / 2 + 1);
+      glide(E.lfo.frequency, 7 + me.speed * 0.5);
+      glide(E.filter.frequency, 260 + pitch * 4 + throttle * 250);
+      glide(E.level.gain, level);
+    }
+
+    // Roulette: one tick each time the spinning HUD icon changes.
+    if (!live) return;
+    if (me.item && me.itemRoll > 0) {
+      const step = Math.floor(world.time * 12);
+      if (step !== this.rollStep) this.rouletteTick(step);
+      this.rollStep = step;
+      this.rolling = true;
+    } else if (this.rolling) {
+      this.rolling = false;
+      if (me.item) this.rouletteStop();
+    }
+  }
+}
+
+/* --------------------------------------------------------------- 17. NETWORK */
+/* Zero-backend multiplayer over PeerJS (WebRTC data channels). PeerJS's free
+   public server only introduces the browsers; race data travels peer to peer.
+
+   The HOST runs the one real simulation (an ordinary World). Guests send only
+   their controls and the host answers with snapshots. Each guest
+     - predicts its own ski, so steering responds at once, and corrects that
+       prediction against the host's copy;
+     - draws everyone else slightly in the past, blending between snapshots.
+   The sea and the course are pure functions, so they are never sent.
+
+     guest -> host:  hello, in (controls, one per physics step), hb, bye
+     host -> guest:  welcome | refuse, lobby, start, s (snapshot), end, hb, bye */
+const PROTOCOL = 1;
+const SILENT = { emit() {} };                    // event sink used while predicting
+
+/* Ski fields a guest needs in order to draw and rank another racer. */
+const SKI_SHARED = ["x","y","z","vx","vz","heading","turnVel","airborne","altitude",
+  "s","lateral","progress","drift","boostTimer","scrapeTimer","turboTimer","spinTimer",
+  "shieldTimer","slowTimer","power","nextBuoy","lapsDone","finishTime"];
+/* Fields of your own ski that only the host may decide (never predicted). */
+const SKI_RULES = ["power","nextBuoy","lapsDone","lapStart","lapTimes","finishTime",
+  "item","itemRoll"];
+/* Fields copied from the predicted ski onto the one you see. */
+const SKI_PREDICTED = ["vx","vy","vz","turnVel","airborne","airTime","altitude",
+  "boostTimer","boostBonus","scrapeTimer","drift","s","lateral","progress",
+  "turboTimer","spinTimer","shieldTimer","slowTimer"];
+
+const monotonic = () => performance.now() / 1000;
+
+/** Encoding helpers shared by both ends. */
+const Wire = {
+  round: v => typeof v === "number" ? Math.round(v * 1e4) / 1e4 : v,
+  cleanName: raw => String(raw ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 3),
+  cleanCode: raw => String(raw ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6),
+  roomCode() {
+    const { alphabet, codeLength } = CONFIG.net;
+    return Array.from({ length: codeLength },
+      () => alphabet[Math.floor(Math.random() * alphabet.length)]).join("");
+  },
+  send(conn, message) {
+    if (!conn || !conn.open) return;
+    try { conn.send(message); } catch (err) { console.warn("send failed", err); }
+  },
+
+  /** Everything about the race that every guest receives. Racers go by grid slot. */
+  snapshot(world) {
+    const { race, items } = world, r = Wire.round;
+    const skis = [...world.players.values()];
+    const slot = ski => skis.indexOf(ski);
+    return {
+      time: r(world.time), ph: race.phase, cd: r(race.countdown), ck: r(race.clock),
+      or: race.standings().map(slot),
+      sk: skis.map(ski => SKI_SHARED.map(k => r(ski[k]))),
+      lt: skis.map(ski => [r(ski.lapStart), ski.lapTimes.map(r)]),
+      bx: items.boxes.flatMap((box, i) => box.timer > 0 ? [i] : []),
+      tp: items.torpedoes.map(t => [t.id, r(t.s), r(t.lateral), slot(t.owner), slot(t.target)]),
+      mn: items.mines.map(m => [m.id, r(m.s), r(m.lateral), slot(m.owner)]),
+      wv: items.waves.map(w => [w.id, r(w.s), r(w.age), slot(w.owner), [...w.hit].map(slot)])
+    };
+  },
+  shared(values) { return Object.fromEntries(SKI_SHARED.map((k, i) => [k, values[i]])); },
+
+  /** Game events carry object references; swap them for numbers and back. */
+  encodeEvent(world, name, data) {
+    const skis = [...world.players.values()], out = { ...data };
+    for (const key of ["ski", "other", "by"]) if (out[key]) out[key] = skis.indexOf(out[key]);
+    if (out.buoy) out.buoy = out.buoy.index;
+    if (out.box) out.box = world.items.boxes.indexOf(out.box);
+    return [name, out];
+  },
+  decodeEvent(world, skis, [name, data]) {
+    const out = { ...data };
+    for (const key of ["ski", "other", "by"]) if (key in out) out[key] = skis[out[key]];
+    if ("buoy" in out) out.buoy = world.track.buoys[out.buoy];
+    if ("box" in out) out.box = world.items.boxes[out.box];
+    const broken = ["ski", "other", "by", "buoy", "box"].some(k => k in out && !out[k]);
+    return broken ? null : { name, data: out };
+  }
+};
+
+/** Browsers freeze animation frames in hidden tabs; a worker keeps a race alive. */
+class BackgroundTicker {
+  constructor(fn) { this.run = () => { if (document.hidden) fn(); }; }
+  start() {
+    if (this.worker || this.timer) return;
+    const fallback = () => { this.timer ||= setInterval(this.run, 16); };
+    try {
+      this.url = URL.createObjectURL(new Blob(["setInterval(() => postMessage(0), 16);"],
+        { type: "text/javascript" }));
+      this.worker = new Worker(this.url);
+      this.worker.onmessage = this.run;
+      this.worker.onerror = fallback;
+    } catch { fallback(); }
+  }
+  stop() {
+    this.worker?.terminate();
+    if (this.url) URL.revokeObjectURL(this.url);
+    clearInterval(this.timer);
+    this.worker = this.timer = this.url = null;
+  }
+}
+
+/** Behaviour common to both ends of a room. */
+class Session {
+  constructor(game, name) {
+    this.game = game;
+    this.world = game.world;
+    this.name = name;
+    this.closed = false;
+    this.racing = false;
+    this.lastBeat = this.lastCheck = monotonic();
+  }
+  /** Called often, also in the lobby: sends heartbeats and drops silent peers. */
+  heartbeat() {
+    if (this.closed) return;
+    const now = monotonic();
+    // If this tab itself was frozen, nobody else deserves the blame.
+    const frozen = now - this.lastCheck > 2.5;
+    this.lastCheck = now;
+    const beat = now - this.lastBeat >= CONFIG.net.heartbeat;
+    if (beat) this.lastBeat = now;
+    this.watch(now, beat, frozen);
+  }
+}
+
+class HostSession extends Session {
+  constructor(game, name) {
+    super(game, name);
+    this.isHost = true;
+    this.id = "p0";
+    this.clients = new Set();        // guests who have said hello, in join order
+    this.strangers = new Set();      // connected, not yet introduced
+    this.nextId = 1;
+    this.raceNo = 0;
+    this.ticks = 0;
+    this.ready = false;
+    this.open(0);
+  }
+
+  open(attempt) {
+    this.code = Wire.roomCode();
+    const peer = this.peer = new Peer(CONFIG.net.prefix + this.code, CONFIG.net.peerOptions);
+    const stale = () => this.closed || peer !== this.peer;
+    clearTimeout(this.openTimer);
+    this.openTimer = setTimeout(() => {
+      if (!stale() && !this.ready) this.fail("COULD NOT REACH THE MATCHMAKING SERVER");
+    }, CONFIG.net.joinTimeout * 1000);
+    peer.on("open", () => {
+      if (stale()) return;
+      clearTimeout(this.openTimer);
+      if (this.ready) return;                       // re-opened after a reconnect
+      this.ready = true;
+      this.publish();
+    });
+    peer.on("connection", conn => { if (!stale()) this.accept(conn); });
+    peer.on("disconnected", () => {
+      // Lost the matchmaking server. Races carry on; reconnect so others can join.
+      setTimeout(() => {
+        if (!stale() && !peer.destroyed && peer.disconnected) peer.reconnect();
+      }, 2000);
+    });
+    peer.on("error", err => {
+      if (stale()) return;
+      if (!this.ready && err.type === "unavailable-id" && attempt < 4) {
+        peer.destroy();                             // room code taken: try another
+        this.open(attempt + 1);
+      } else if (!this.ready || peer.destroyed) {
+        this.fail(`COULD NOT KEEP THE ROOM OPEN (${err.type})`);
+      } else console.warn("peer error", err.type);  // one guest or a server hiccup
+    });
+  }
+
+  accept(conn) {
+    const client = { conn, id: null, name: "", lastSeen: monotonic(), inRace: false };
+    this.strangers.add(client);
+    conn.on("data", message => this.receive(client, message));
+    conn.on("close", () => this.drop(client));
+    conn.on("error", () => this.drop(client));
+  }
+
+  receive(client, m) {
+    if (this.closed || !m || typeof m !== "object") return;
+    client.lastSeen = monotonic();
+    if (m.t === "hello" && this.strangers.has(client)) this.admit(client, m);
+    else if (!this.clients.has(client)) return;
+    else if (m.t === "in") this.queueInput(client, m);
+    else if (m.t === "bye") this.drop(client);
+  }
+
+  admit(client, m) {
+    this.strangers.delete(client);
+    const refuse = reason => {
+      Wire.send(client.conn, { t: "refuse", reason });
+      setTimeout(() => client.conn.close(), 800);     // let the message arrive first
+    };
+    if (m.v !== PROTOCOL) return refuse("DIFFERENT GAME VERSION - BOTH RELOAD THE PAGE");
+    if (this.clients.size + 1 >= CONFIG.net.maxPlayers) return refuse("THAT ROOM IS FULL");
+    client.id = `p${this.nextId++}`;
+    client.name = Wire.cleanName(m.name) || "???";
+    this.clients.add(client);
+    Wire.send(client.conn, { t: "welcome", id: client.id, code: this.code });
+    this.publish();
+  }
+
+  /** Forget a guest. Mid-race, a CPU takes the wheel so the field stays whole. */
+  drop(client) {
+    this.strangers.delete(client);
+    if (this.closed || !this.clients.delete(client)) return;
+    client.conn.close();
+    if (this.racing && client.inRace) {
+      const ski = this.world.players.get(client.id);
+      if (ski) {
+        const bot = this.world.drivers.size % CONFIG.ai.length;
+        this.world.drivers.set(ski.id, new AIDriver(this.world.track, CONFIG.ai[bot]));
+        ski.isAI = true;
+        this.game.notice(`${ski.name} LEFT - CPU TAKES OVER`);
+      }
+    }
+    this.publish();
+  }
+
+  roster() { return [this, ...this.clients].map(p => ({ id: p.id, name: p.name })); }
+
+  /** Tell everyone who is in the room. */
+  publish() {
+    if (this.closed || !this.ready) return;
+    const players = this.roster();
+    for (const c of this.clients)
+      Wire.send(c.conn, { t: "lobby", players, racing: this.racing });
+    this.game.showRoom({ code: this.code, players, you: this.id, isHost: true, racing: this.racing });
+  }
+
+  startRace() {
+    if (this.closed || !this.ready || this.racing) return;
+    this.racing = true;
+    this.raceNo++;
+    this.ticks = 0;
+    const roster = buildRoster(this.roster(), Math.random);
+    for (const c of this.clients) {
+      Object.assign(c, { inRace: true, queue: [], seq: 0, ack: 0, outbox: [], last: NO_CONTROLS });
+      Wire.send(c.conn, { t: "start", n: this.raceNo, roster, you: c.id });
+    }
+    this.game.beginRace(roster, this.id);
+    this.world.events.tap = (name, data) => {
+      const event = Wire.encodeEvent(this.world, name, data);
+      for (const c of this.clients) {
+        if (!c.inRace) continue;
+        c.outbox.push(event);
+        if (c.outbox.length > 60) c.outbox.shift();
+      }
+    };
+    this.publish();
+  }
+
+  endRace() {
+    if (this.closed || !this.racing) return;
+    this.racing = false;
+    this.world.events.tap = null;
+    for (const c of this.clients) {
+      c.inRace = false;
+      Wire.send(c.conn, { t: "end" });
+    }
+    this.game.endRace();
+    this.publish();
+  }
+
+  /** Guests' controls are untrusted: clamp them and ignore stale ones. */
+  queueInput(c, m) {
+    if (!c.inRace || m.n !== this.raceNo || !Number.isInteger(m.q) || m.q <= c.seq) return;
+    const unit = (v, lo) => Number.isFinite(v) ? clamp(v, lo, 1) : 0;
+    c.seq = m.q;
+    c.queue.push({ seq: m.q, controls: {
+      throttle: unit(m.th, 0), brake: unit(m.br, 0), steer: unit(m.st, -1), item: m.it === true
+    } });
+    if (c.queue.length > 120) c.queue.shift();
+  }
+
+  /** Use exactly one queued input per guest per physics step. */
+  feed(c) {
+    const ski = this.world.players.get(c.id);
+    if (!ski) return;
+    let item = false;
+    if (c.queue.length > CONFIG.net.inputQueue) {      // fell behind: catch up
+      for (const dropped of c.queue.splice(0, c.queue.length - 2)) {
+        item ||= dropped.controls.item;                // but never lose a Spacebar press
+      }
+    }
+    const next = c.queue.shift();
+    if (next) { c.last = next.controls; c.ack = next.seq; }
+    const controls = next ? next.controls : c.last;
+    ski.controls = { ...controls, item: item || Boolean(next && controls.item) };
+  }
+
+  /** One physics step of an online race. */
+  tick(dt, controls) {
+    for (const c of this.clients) if (c.inRace) this.feed(c);
+    this.world.step(dt, controls);
+    const every = Math.max(1, Math.round(1 / (CONFIG.net.snapshotRate * CONFIG.step)));
+    if (++this.ticks % every === 0) this.broadcast();
+  }
+
+  broadcast() {
+    const common = Wire.snapshot(this.world);
+    for (const c of this.clients) {
+      const ski = c.inRace && this.world.players.get(c.id);
+      if (!ski) continue;
+      // A congested link gets fewer snapshots; its events wait in the outbox.
+      if ((c.conn.dataChannel?.bufferedAmount ?? 0) > CONFIG.net.maxBuffered) continue;
+      Wire.send(c.conn, { t: "s", n: this.raceNo, ...common,
+        me: ski.serialize().map(Wire.round), ack: c.ack, ev: c.outbox });
+      c.outbox = [];
+    }
+  }
+
+  watch(now, beat, frozen) {
+    for (const c of [...this.clients, ...this.strangers]) {
+      if (frozen) c.lastSeen = now;
+      if (beat) Wire.send(c.conn, { t: "hb" });
+      if (now - c.lastSeen > CONFIG.net.timeout) {
+        c.conn.close();
+        this.drop(c);
+      }
+    }
+  }
+
+  fail(message) {
+    this.leave();
+    this.game.sessionEnded(message);
+  }
+
+  leave() {
+    if (this.closed) return;
+    this.closed = true;
+    clearTimeout(this.openTimer);
+    this.world.events.tap = null;
+    for (const c of this.clients) Wire.send(c.conn, { t: "bye" });
+    // Give the goodbye a moment to leave before tearing the connection down.
+    const peer = this.peer;
+    setTimeout(() => peer.destroy(), 150);
+  }
+}
+
+class ClientSession extends Session {
+  constructor(game, name, code) {
+    super(game, name);
+    this.isHost = false;
+    this.code = code;
+    this.joined = false;
+    this.lastSeen = monotonic();
+    const peer = this.peer = new Peer(CONFIG.net.peerOptions);
+    this.joinTimer = setTimeout(() => this.fail(
+      "COULD NOT CONNECT - CHECK THE CODE (SOME NETWORKS BLOCK PEER-TO-PEER)"),
+      CONFIG.net.joinTimeout * 1000);
+    peer.on("open", () => {
+      if (this.closed || this.conn) return;
+      const conn = this.conn = peer.connect(CONFIG.net.prefix + code,
+        { reliable: true, serialization: "json" });
+      conn.on("open", () => Wire.send(conn, { t: "hello", v: PROTOCOL, name }));
+      conn.on("data", message => this.receive(message));
+      conn.on("close", () => this.fail("LOST CONNECTION TO THE HOST"));
+      conn.on("error", () => this.fail("LOST CONNECTION TO THE HOST"));
+    });
+    peer.on("error", err => {
+      if (this.closed) return;
+      if (err.type === "peer-unavailable") this.fail(`ROOM ${code} NOT FOUND`);
+      else if (!this.joined || peer.destroyed) this.fail(`CONNECTION FAILED (${err.type})`);
+      else console.warn("peer error", err.type);   // the data link may well survive
+    });
+  }
+
+  receive(m) {
+    if (this.closed || !m || typeof m !== "object") return;
+    this.lastSeen = monotonic();
+    switch (m.t) {
+      case "welcome":
+        this.joined = true;
+        this.id = m.id;
+        clearTimeout(this.joinTimer);
+        break;
+      case "lobby":
+        this.game.showRoom({ code: this.code, you: this.id, isHost: false, racing: m.racing === true,
+          players: m.players.map(p => ({ id: p.id, name: Wire.cleanName(p.name) || "???" })) });
+        break;
+      case "start": this.begin(m); break;
+      case "s":     this.snapshot(m); break;
+      case "end":
+        this.racing = false;
+        this.game.endRace();
+        break;
+      case "refuse": this.fail(String(m.reason).slice(0, 60)); break;
+      case "bye":    this.fail("THE HOST CLOSED THE ROOM"); break;
+    }
+  }
+
+  begin(m) {
+    const roster = m.roster.map(e => ({ ...e, name: Wire.cleanName(e.name) || "???",
+      digit: String(e.digit).slice(0, 1) }));
+    this.racing = true;
+    this.raceNo = m.n;
+    this.game.beginRace(roster, this.id);
+    this.skis = [...this.world.players.values()];
+    const mine = roster.find(e => e.id === this.id);
+    this.pred = new JetSki(this.id, mine);               // the predicted copy of my ski
+    this.pred.pace = mine.pace;
+    this.pred.spawn(this.world.track, mine.progress, mine.lateral);
+    this.buffer = [];          // recent snapshots, oldest first
+    this.latest = null;
+    this.pending = [];         // inputs the host has not confirmed yet
+    this.events = [];          // other racers' events, waiting for their moment
+    this.seq = 0;
+    this.error = { x: 0, z: 0, heading: 0 };
+  }
+
+  snapshot(m) {
+    if (!this.racing || m.n !== this.raceNo || m.sk.length !== this.skis.length) return;
+    const now = monotonic();
+    // Estimate the host's clock from the quickest recent deliveries.
+    const sample = m.time - now;
+    if (!this.latest || sample > this.offset) this.offset = sample;
+    else this.offset += (sample - this.offset) * 0.02;
+    if (!this.latest) this.renderTime = m.time - CONFIG.net.interpDelay;
+    this.latest = m;
+    this.buffer.push(m);
+    while (this.buffer.length > 40) this.buffer.shift();
+
+    const { race } = this.world;
+    race.order = m.or.map(i => this.skis[i]).filter(Boolean);
+    this.skis.forEach((ski, i) => {                      // rules apply immediately
+      const shared = Wire.shared(m.sk[i]);
+      for (const k of ["power", "nextBuoy", "lapsDone", "finishTime"]) ski[k] = shared[k];
+      [ski.lapStart, ski.lapTimes] = m.lt[i];
+    });
+    this.reconcile(m);
+
+    for (const raw of m.ev) {
+      const event = Wire.decodeEvent(this.world, this.skis, raw);
+      if (!event) continue;
+      const me = this.world.local, d = event.data;
+      // Your own news is shown at once; the rest waits until you can see it happen.
+      if (event.name === "go" || d.ski === me || d.by === me)
+        this.world.events.emit(event.name, d);
+      else this.events.push({ ...event, time: m.time });
+    }
+  }
+
+  /** Rewind to the host's version of my ski, then replay unconfirmed inputs. */
+  reconcile(m) {
+    const pred = this.pred, before = { x: pred.x, z: pred.z, heading: pred.heading };
+    const first = this.predTime === undefined || this.buffer.length === 1;
+    pred.applySnapshot(m.me, this.world.track);
+    const me = this.world.local;
+    for (const k of SKI_RULES) me[k] = pred[k];
+    this.predTime = m.time;
+    this.pending = this.pending.filter(p => p.seq > m.ack);
+    for (const p of this.pending) this.predict(p.controls);
+
+    // Hide the correction by fading it out over the next few frames.
+    const e = this.error;
+    if (first) { e.x = e.z = e.heading = 0; return; }
+    e.x += before.x - pred.x;
+    e.z += before.z - pred.z;
+    e.heading = angleDiff(e.heading + before.heading - pred.heading, 0);
+    if (Math.hypot(e.x, e.z) > CONFIG.net.snapDistance) e.x = e.z = e.heading = 0;
+  }
+
+  predict(controls) {
+    const { track, waves } = this.world;
+    this.predTime += CONFIG.step;
+    this.pred.controls = this.latest.ph === "racing" ? controls : NO_CONTROLS;
+    this.pred.update(CONFIG.step, { track, waves, time: this.predTime, events: SILENT });
+  }
+
+  /** One physics step on a guest: send input, predict, then compose the picture. */
+  tick(dt, controls) {
+    if (!this.latest) return;
+    const seq = ++this.seq;
+    Wire.send(this.conn, { t: "in", n: this.raceNo, q: seq, th: controls.throttle,
+      br: controls.brake, st: controls.steer, it: controls.item });
+    this.pending.push({ seq, controls });
+    if (this.pending.length > 90) this.pending.shift();
+    if (this.pred.finishTime === null) this.predict(controls);
+
+    // Playback clock: runs smoothly, nudged toward "host time minus a delay".
+    const N = CONFIG.net, hostNow = monotonic() + this.offset;
+    const drift = hostNow - N.interpDelay - this.renderTime;
+    if (Math.abs(drift) > 0.5) this.renderTime += drift;
+    else this.renderTime += dt * (1 + clamp(drift * 2, -0.25, 0.25));
+
+    this.compose(dt, hostNow);
+  }
+
+  compose(dt, hostNow) {
+    const world = this.world, N = CONFIG.net, rt = this.renderTime, m = this.latest;
+    world.time = rt;
+    const since = clamp(hostNow - m.time, 0, 0.5);
+    world.race.phase = m.ph;
+    world.race.countdown = m.ph === "countdown" ? Math.max(0.01, m.cd - since) : m.cd;
+    world.race.clock = m.ck + (m.ph === "racing" ? since : 0);
+
+    // The two snapshots either side of the playback clock.
+    let i = this.buffer.length - 1;
+    while (i > 0 && this.buffer[i].time > rt) i--;
+    const a = this.buffer[i], b = this.buffer[i + 1] || a;
+    const f = b === a ? 0 : clamp((rt - a.time) / (b.time - a.time), 0, 1);
+    const ahead = b === a ? clamp(rt - a.time, 0, N.extrapolate) : 0;
+
+    const me = world.local;
+    this.skis.forEach((ski, k) => {
+      if (ski !== me || ski.finished) this.blend(ski, k, a, b, f, ahead);
+      else this.showPrediction(me, dt);
+      world.effects.trail(ski);
+    });
+    this.blendItems(a, b, f, ahead);
+
+    while (this.events.length && this.events[0].time <= rt) {
+      const event = this.events.shift();
+      world.events.emit(event.name, event.data);
+    }
+    world.effects.update(dt);
+    world.updateCamera(dt);
+  }
+
+  showPrediction(me, dt) {
+    const pred = this.pred, e = this.error, waves = this.world.waves;
+    const keep = Math.exp(-CONFIG.net.smoothing * dt);
+    e.x *= keep; e.z *= keep; e.heading *= keep;
+    for (const k of SKI_PREDICTED) me[k] = pred[k];
+    me.x = pred.x + e.x;
+    me.z = pred.z + e.z;
+    me.heading = angleDiff(pred.heading + e.heading, 0);
+    // The prediction lives slightly ahead of the drawn sea: keep the ski's height
+    // above the water, not its absolute height.
+    me.y = waves.height(me.x, me.z, this.renderTime) +
+           pred.y - waves.height(pred.x, pred.z, this.predTime);
+  }
+
+  blend(ski, k, a, b, f, ahead) {
+    const A = Wire.shared(a.sk[k]), B = Wire.shared(b.sk[k]);
+    const { waves, track } = this.world;
+    const near = f < 0.5 ? A : B;
+    for (const key of ["airborne", "scrapeTimer"]) ski[key] = near[key];
+    for (const key of ["x","z","vx","vz","turnVel","altitude","lateral","progress","drift",
+                       "boostTimer","turboTimer","spinTimer","shieldTimer","slowTimer"])
+      ski[key] = lerp(A[key], B[key], f);
+    ski.heading = angleDiff(A.heading + angleDiff(B.heading, A.heading) * f, 0);
+    ski.s = mod(A.s + track.delta(B.s, A.s) * f, track.length);
+    ski.x += ski.vx * ahead;                       // short gap in data: coast on
+    ski.z += ski.vz * ahead;
+    const lift = lerp(A.y - waves.height(A.x, A.z, a.time),
+                      B.y - waves.height(B.x, B.z, b.time), f);
+    ski.y = waves.height(ski.x, ski.z, this.renderTime) + lift;
+  }
+
+  blendItems(a, b, f, ahead) {
+    const { items, track, effects } = this.world, I = CONFIG.items;
+    const racer = i => this.skis[i] || null;
+    const along = (from, to) => mod(from + track.delta(to, from) * f, track.length);
+    const before = (list, id) => list.find(entry => entry[0] === id);
+    items.boxes.forEach((box, i) => { box.timer = b.bx.includes(i) ? 1 : 0; });
+    items.torpedoes = b.tp.map(next => {
+      const [id, s, lateral, owner, target] = next, was = before(a.tp, id) || next;
+      const shot = { ...track.place(along(was[1], s) + I.torpedo.speed * ahead,
+        lerp(was[2], lateral, f)), id, owner: racer(owner), target: racer(target), age: 0 };
+      effects.add({ x: shot.x - shot.dx, y: 0, z: shot.z - shot.dz, life: 0.3 });
+      return shot;
+    });
+    items.mines = b.mn.map(([id, s, lateral, owner]) =>
+      ({ ...track.place(s, lateral), id, owner: racer(owner), age: 0 }));
+    items.waves = b.wv.map(next => {
+      const [id, s, age, owner, hit] = next, was = before(a.wv, id) || next;
+      return { id, owner: racer(owner), hit: new Set(hit.map(racer)),
+        s: mod(along(was[1], s) + I.wave.speed * ahead, track.length),
+        age: lerp(was[2], age, f) + ahead };
+    });
+  }
+
+  watch(now, beat, frozen) {
+    if (frozen) this.lastSeen = now;
+    if (beat) Wire.send(this.conn, { t: "hb" });
+    if (this.joined && now - this.lastSeen > CONFIG.net.timeout)
+      this.fail("LOST CONNECTION TO THE HOST");
+  }
+
+  fail(message) {
+    if (this.closed) return;
+    this.leave();
+    this.game.sessionEnded(message);
+  }
+
+  leave() {
+    if (this.closed) return;
+    this.closed = true;
+    clearTimeout(this.joinTimer);
+    Wire.send(this.conn, { t: "bye" });
+    const peer = this.peer;
+    setTimeout(() => peer.destroy(), 150);
+  }
+}
+
+/* ----------------------------------------------------------------- 18. LOBBY */
+/* Menu and room screens are ordinary HTML laid over the canvas. Names arriving
+   from other players are only ever inserted with textContent. */
+class Lobby {
+  constructor(game) {
+    this.game = game;
+    const ids = ["lobby", "logo", "menu", "name", "create", "code", "join", "solo", "records",
+      "busy", "busy-text", "cancel", "room", "room-code", "copy", "link", "local-note",
+      "count", "players", "room-note", "start", "leave", "status"];
+    this.el = Object.fromEntries(ids.map(id =>
+      [id.replace(/-(\w)/g, (_, c) => c.toUpperCase()), document.getElementById(id)]));
+    const el = this.el;
+
+    el.logo.textContent = [0, 1, 2, 3, 4].map(r =>
+      [..."JET SKI"].map(ch => BIG_LETTERS[ch][r]).join(" ")).join("\n");
+    try { el.name.value = Wire.cleanName(localStorage.getItem("asciiJetSkiName")); }
+    catch { /* storage blocked */ }
+    el.name.addEventListener("input", () => { el.name.value = Wire.cleanName(el.name.value); });
+    el.code.addEventListener("input", () => { el.code.value = Wire.cleanCode(el.code.value); });
+    this.invite = Wire.cleanCode(new URLSearchParams(location.search).get("room"));
+    el.code.value = this.invite;
+
+    el.create.addEventListener("click", () => {
+      const name = this.requireName();
+      if (name) game.createRoom(name);
+    });
+    el.join.addEventListener("click", () => {
+      const name = this.requireName();
+      if (!name) return;
+      if (el.code.value.length < 3) return this.status("TYPE THE ROOM CODE FIRST", true, el.code);
+      game.joinRoom(name, el.code.value);
+    });
+    el.solo.addEventListener("click", () => {
+      this.saveName();
+      game.startSolo(el.name.value.length === 3 ? el.name.value : "YOU");
+    });
+    el.name.addEventListener("keydown", e => {
+      if (e.key === "Enter") (el.code.value ? el.join : el.create).click();
+    });
+    el.code.addEventListener("keydown", e => { if (e.key === "Enter") el.join.click(); });
+    el.cancel.addEventListener("click", () => game.leave());
+    el.leave.addEventListener("click", () => game.leave());
+    el.start.addEventListener("click", () => game.startOnlineRace());
+    el.copy.addEventListener("click", () => this.copyLink());
+    el.link.addEventListener("focus", () => el.link.select());
+  }
+
+  saveName() {
+    try { localStorage.setItem("asciiJetSkiName", this.el.name.value); }
+    catch { /* storage blocked */ }
+  }
+  requireName() {
+    if (this.el.name.value.length !== 3) {
+      this.status("ENTER A 3-LETTER NAME FIRST", true, this.el.name);
+      return null;
+    }
+    this.saveName();
+    return this.el.name.value;
+  }
+  status(text, isError = false, focus = null) {
+    this.el.status.textContent = text;
+    this.el.status.classList.toggle("error", isError);
+    focus?.focus();
+  }
+  /** Show one of "menu" | "busy" | "room". */
+  view(which) {
+    this.el.lobby.hidden = false;
+    for (const key of ["menu", "busy", "room"]) this.el[key].hidden = key !== which;
+  }
+  showMenu(message = "", isError = false) {
+    const { el, game } = this;
+    this.view("menu");
+    const { race, lap } = game.records;
+    el.records.textContent = `RECORD RACE ${formatTime(race)}   LAP ${formatTime(lap)}`;
+    if (!message && this.invite)
+      message = `INVITED TO ROOM ${this.invite} - ENTER A NAME AND PRESS JOIN`;
+    this.status(message, isError, el.name.value.length === 3 ? null : el.name);
+  }
+  showBusy(text) {
+    this.view("busy");
+    this.el.busyText.textContent = text;
+    this.status("");
+  }
+
+  showRoom({ code, players, you, isHost, racing }) {
+    const el = this.el, max = CONFIG.net.maxPlayers;
+    const arriving = el.room.hidden;
+    this.view("room");
+    el.roomCode.textContent = code;
+    const url = new URL(location.href);
+    url.search = "";
+    url.hash = "";
+    url.searchParams.set("room", code);
+    el.link.value = url.href;
+    el.localNote.hidden = location.protocol !== "file:";
+    if (arriving) el.copy.textContent = "COPY INVITE LINK";
+    el.count.textContent = `PILOTS ${players.length}/${max}`;
+    el.players.replaceChildren(...Array.from({ length: max }, (_, i) => {
+      const p = players[i], row = document.createElement("li");
+      const tags = p ? [p.id === "p0" ? "HOST" : "", p.id === you ? "YOU" : ""].filter(Boolean) : [];
+      row.textContent = p ? `${p.name}  ${tags.join(", ")}` : "- - -";
+      if (p) row.style.color = PALETTE[INK.ski + i];     // their jet ski colour
+      row.classList.toggle("open", !p);
+      return row;
+    }));
+    const bots = Math.max(0, CONFIG.grid.minRacers - players.length);
+    const field = bots ? `${bots} CPU RACER${bots > 1 ? "S" : ""} WILL FILL THE GRID`
+                       : "NO CPU RACERS - HUMANS ONLY";
+    el.roomNote.textContent = racing ? "RACE IN PROGRESS - YOU ARE IN THE NEXT ONE"
+      : isHost ? field : `${field}. WAITING FOR THE HOST...`;
+    el.start.hidden = !isHost;
+    this.status("");
+    if (arriving) (isHost ? el.start : el.leave).focus();
+  }
+
+  async copyLink() {
+    const { link, copy } = this.el;
+    let ok = false;
+    try { await navigator.clipboard.writeText(link.value); ok = true; }
+    catch {                                   // older browsers and some file pages
+      link.focus(); link.select();
+      try { ok = document.execCommand("copy"); } catch { /* leave it selected */ }
+    }
+    copy.textContent = ok ? "COPIED!" : "PRESS CTRL+C TO COPY";
+  }
+
+  hide() {
+    document.activeElement?.blur();
+    this.el.lobby.hidden = true;
+  }
+}
+
+/* ------------------------------------------------------------------ 19. GAME */
+class Game {
+  constructor(canvas) {
+    this.screen = new AsciiScreen(canvas);
+    this.input = new Input();
+    this.world = new World();
+    this.renderer = new Renderer(this.screen);
+    this.records = this.loadRecords();           // best times, in seconds
+    this.hud = new Hud(this.screen, this.world, this.records);
+    this.state = "menu";                         // "menu" | "lobby" | "running" | "paused"
+    this.mode = "solo";                          // "solo" | "host" | "client"
+    this.session = null;                         // the online room, if any
+    this.soloName = "YOU";
+    this.confirm = {};                           // keys waiting for a second press
+    this.accumulator = 0;
+    this.last = null;
+    this.lobby = new Lobby(this);
+    this.sound = new Sound(this, document.getElementById("mute"));
+    this.ticker = new BackgroundTicker(() => this.advance(performance.now()));
+    this.input.onPress = code => this.onKey(code);
+    this.world.events.on("lap",    d => this.record(d.ski, "lap", d.lapTime));
+    this.world.events.on("finish", d => this.record(d.ski, "race", d.ski.finishTime));
+    addEventListener("blur", () => {
+      if (this.state === "running" && this.mode === "solo") this.pause();
+    });
+    addEventListener("pagehide", () => { if (this.session) this.leave(); });
+    this.lobby.showMenu();
+    requestAnimationFrame(t => this.frame(t));
+  }
+
+  /* ---- moving between screens */
+  startSolo(name) {
+    this.leave();
+    this.soloName = name;
+    this.restart();
+    this.lobby.hide();
+    this.input.setEnabled(true);
+  }
+  createRoom(name) { this.connect("host", () => new HostSession(this, name), "CREATING ROOM..."); }
+  joinRoom(name, code) {
+    this.connect("client", () => new ClientSession(this, name, code), `JOINING ROOM ${code}...`);
+  }
+  connect(mode, make, message) {
+    this.leave();
+    if (typeof window.Peer !== "function") {
+      this.lobby.showMenu("MULTIPLAYER LIBRARY NOT LOADED - WAIT A MOMENT, OR CHECK YOUR CONNECTION AND RELOAD", true);
+      return;
+    }
+    this.mode = mode;
+    this.state = "lobby";
+    this.lobby.showBusy(message);
+    try { this.session = make(); }
+    catch (err) {
+      console.error(err);
+      this.sessionEnded("THIS BROWSER COULD NOT START A PEER-TO-PEER CONNECTION");
+      return;
+    }
+    this.ticker.start();
+  }
+  startOnlineRace() { if (this.mode === "host") this.session?.startRace(); }
+
+  /** Session callback: the room's player list changed. */
+  showRoom(info) { if (this.state === "lobby") this.lobby.showRoom(info); }
+  /** Session callback: the host started a race. */
+  beginRace(roster, localId) {
+    this.world.setup(roster, localId);
+    if (this.mode === "host") this.world.race.start();
+    this.resetControls();
+    this.accumulator = 0;
+    this.state = "running";
+    this.lobby.hide();
+    this.input.setEnabled(true);
+  }
+  /** Session callback: back to the room. */
+  endRace() {
+    if (this.state === "lobby") return;
+    this.state = "lobby";
+    this.input.setEnabled(false);
+    this.world.reset();
+    this.hud.reset();
+    this.lobby.view("room");
+  }
+  /** Session callback: the room is gone. */
+  sessionEnded(message) {
+    this.session = null;
+    this.toMenu(message, true);
+  }
+  leave() {
+    this.session?.leave();
+    this.session = null;
+    this.toMenu();
+  }
+  toMenu(message, isError) {
+    this.ticker.stop();
+    this.mode = "solo";
+    this.state = "menu";
+    this.input.setEnabled(false);
+    this.world.reset();
+    this.resetControls();
+    this.lobby.showMenu(message, isError);
+  }
+  notice(text) { this.hud.flash(text, 3, 4); }
+
+  /* ---- keys during a race */
+  resetControls() {
+    this.hud.reset();
+    this.input.itemLatch = false;
+    this.confirm = {};
+  }
+  /** True on the second press of the same key within two seconds. */
+  twice(code, prompt) {
+    const now = performance.now();
+    if (now - (this.confirm[code] ?? -1e9) < 2000) return true;
+    this.confirm[code] = now;
+    this.hud.flash(prompt, 5, 4);
+    return false;
+  }
+  onKey(code) {
+    if (this.state !== "running" && this.state !== "paused") return;
+    if (code === "Escape") {
+      if (this.state === "paused" || this.twice(code, "PRESS ESC AGAIN TO LEAVE")) this.leave();
+    } else if (this.mode === "solo") {
+      if (code === "KeyR") this.restart();
+      else if (code === "KeyP") {
+        if (this.state === "paused") {
+          this.state = "running";
+          this.input.itemLatch = false;        // ignore taps made while paused
+        } else this.pause();
+      }
+    } else if (code === "KeyR" && this.mode === "host") {
+      if (this.world.local.finished || this.twice(code, "PRESS R AGAIN TO END THE RACE"))
+        this.session.endRace();
+    } else if (code === "KeyP") this.hud.flash("NO PAUSING ONLINE", 2);
+  }
+  pause() { this.state = "paused"; }
+  /** (Re)start a solo race. */
+  restart() {
+    this.world.setup(buildRoster([{ id: "local", name: this.soloName }]), "local");
+    this.world.race.start();
+    this.resetControls();
+    this.state = "running";
+  }
+
+  record(ski, kind, time) {
+    if (ski !== this.world.local) return;
+    if (this.records[kind] !== null && time >= this.records[kind]) return;
+    this.records[kind] = time;
+    try { localStorage.setItem("asciiJetSkiRecords", JSON.stringify(this.records)); }
+    catch { /* storage blocked */ }
+  }
+  loadRecords() {
+    try {
+      const saved = JSON.parse(localStorage.getItem("asciiJetSkiRecords"));
+      if (saved) return { race: saved.race ?? null, lap: saved.lap ?? null };
+    } catch { /* storage blocked or corrupt */ }
+    return { race: null, lap: null };
+  }
+
+  /* ---- the clock */
+  /** Run the simulation (or network playback) up to the time `now`. */
+  advance(now) {
+    // Online races must keep up with the wall clock, even after a slow frame.
+    const most = this.session ? 0.25 : 0.1;
+    const dt = this.last === null ? 0 : clamp((now - this.last) / 1000, 0, most);
+    this.last = now;
+    if (this.state !== "paused") {
+      this.accumulator += dt;
+      while (this.accumulator >= CONFIG.step) {
+        this.tick(CONFIG.step);
+        this.accumulator -= CONFIG.step;
+      }
+      this.hud.update(dt);
+    }
+    this.session?.heartbeat();
+  }
+  tick(dt) {
+    const racing = this.state === "running";
+    const controls = racing ? this.input.read() : NO_CONTROLS;
+    if (racing && this.session) this.session.tick(dt, controls);
+    else this.world.step(dt, controls);          // solo, or the sea behind the menus
+  }
+  frame(now) {
+    // Fixed timestep keeps physics identical on 60 Hz and 144 Hz displays.
+    this.advance(now);
+    this.sound.update();
+    this.renderer.draw(this.world);
+    this.hud.draw(this.world, this.state, this.mode);
+    requestAnimationFrame(t => this.frame(t));
+  }
+}
+
+// Exposed for debugging from the browser console.
+window.game = new Game(document.getElementById("screen"));
+</script>
+</body>
+</html>
